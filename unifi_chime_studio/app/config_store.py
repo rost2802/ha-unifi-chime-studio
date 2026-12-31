@@ -70,7 +70,7 @@ class ConfigStore:
 
     def __init__(self, data_dir: Path | None = None) -> None:
         self._lock = threading.RLock()
-        self.data_dir = data_dir or DATA_DIR
+        self.data_dir = Path(data_dir) if data_dir is not None else Path(os.environ.get("DATA_DIR", "/data"))
         self.audio_dir = self.data_dir / "audio"
         self.raw_audio_dir = self.audio_dir / "raw"
         self.export_audio_dir = self.audio_dir / "exports"

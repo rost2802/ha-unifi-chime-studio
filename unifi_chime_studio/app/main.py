@@ -404,5 +404,3 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     return app
 
-
-app = create_app()
