@@ -1,0 +1,36 @@
+name: CI Build & Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install system & Python dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          pip install --upgrade pip
+          pip install -r unifi_chime_studio/requirements.txt pyyaml
+
+      - name: Validate YAML & JavaScript syntax
+        run: |
+          python3 -c "import yaml; yaml.safe_load(open('repository.yaml')); yaml.safe_load(open('unifi_chime_studio/config.yaml')); print('YAML OK')"
+          node --check unifi_chime_studio/app/static/app.js
+
+      - name: Run full test suite (including ffmpeg & FastAPI TestClient)
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Verify Home Assistant App Dockerfile build
+        run: docker build -t unifi-chime-studio:ci ./unifi_chime_studio

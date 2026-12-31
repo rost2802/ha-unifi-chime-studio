@@ -1,0 +1,8 @@
+# Changelog
+
+## 1.0.0
+- Initiales Release von **UniFi Chime Studio** als universelle Home Assistant App (Ingress + MQTT Discovery).
+- Offizielle UniFi Protect Integration API (`X-API-Key`) für Smart Chimes (`ringSettings`, `ringtoneId`, Lautstärke, Wiederholungen).
+- Lokale UniFi Protect Session-API für Ringtone-Liste, G6 Entry / Türklingel-Tonsteuerung, Test-Klingeln, Auto-Upload-Versuch und bereinigte Live-API-Diagnose.
+- Integriertes Sound-Studio mit Audio-Upload, URL-/YouTube-Download (`yt-dlp`), MyInstants-Suche, interaktivem Browser-Wellenform-Editor (Trim, Fade, Lautstärke, Normalisierung) und Protect-konformem MP3-Export (< 1 MB Mono).
+- Presets und jährlich wiederkehrende Saison-Zeitpläne (Weihnachten, Halloween, Silvester, Nachtruhe).

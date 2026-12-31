@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>UniFi Chime Studio</title>
+  <link rel="stylesheet" href="static/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">🔔</div>
+        <div>
+          <h1>UniFi Chime Studio</h1>
+          <p class="subtitle">Klingeltöne, Audio-Studio &amp; Saison-Zeitpläne für UniFi Protect</p>
+        </div>
+      </div>
+      <div class="topbar-status">
+        <span id="badge-protect" class="status-pill neutral">Protect: Nicht verbunden</span>
+        <span id="badge-mqtt" class="status-pill neutral">MQTT: –</span>
+        <button id="btn-sync" class="btn btn-primary" title="Geräte und Klingeltöne aus UniFi Protect abrufen">
+          ↻ Mit Protect synchronisieren
+        </button>
+      </div>
+    </header>
+
+    <div id="setup-banner" class="banner hidden">
+      <div>
+        <strong>Willkommen bei UniFi Chime Studio!</strong>
+        <span>Bitte hinterlege zuerst unter <em>Einstellungen</em> deine UniFi Protect Adresse sowie deinen API-Key (und optional deinen lokalen Protect-Benutzer für G6 Entry &amp; Auto-Upload).</span>
+      </div>
+      <button class="btn btn-primary btn-sm" data-goto-tab="settings">Jetzt einrichten →</button>
+    </div>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="devices">🏠 Geräte &amp; Töne</button>
+      <button class="tab" data-tab="studio">🎚️ Sound-Studio &amp; Download</button>
+      <button class="tab" data-tab="schedules">📅 Presets &amp; Zeitpläne</button>
+      <button class="tab" data-tab="settings">⚙️ Einstellungen &amp; Diagnose</button>
+    </nav>
+
+    <main class="content">
+      <!-- TAB 1: DEVICES -->
+      <section id="tab-devices" class="tab-panel active">
+        <div class="section-header">
+          <div>
+            <h2>Erkannte UniFi Protect Geräte</h2>
+            <p class="muted">Schalte Klingeltöne direkt in UniFi Protect für Smart Chimes und Türklingeln (z. B. G6 Entry) um.</p>
+          </div>
+          <div id="active-preset-summary" class="preset-badge-box"></div>
+        </div>
+
+        <div class="subsection">
+          <h3>🔊 Smart Chimes (Innen-Gong)</h3>
+          <div id="chimes-grid" class="card-grid"></div>
+        </div>
+
+        <div class="subsection">
+          <h3>🚪 Türklingeln (z. B. G6 Entry)</h3>
+          <div id="doorbells-grid" class="card-grid"></div>
+        </div>
+
+        <div class="subsection">
+          <h3>🎼 Verfügbare Töne in UniFi Protect (<span id="protect-ringtones-count">0</span>)</h3>
+          <div id="protect-ringtones-list" class="chip-grid"></div>
+        </div>
+      </section>
+
+      <!-- TAB 2: SOUND STUDIO -->
+      <section id="tab-studio" class="tab-panel">
+        <div class="studio-import-grid">
+          <div class="card">
+            <h3>📤 Datei hochladen</h3>
+            <p class="muted small">MP3, WAV, M4A, OGG, FLAC oder WEBM – wird automatisch für UniFi Protect (&lt; 1 MB Mono MP3) aufbereitet.</p>
+            <form id="form-upload" class="stack">
+              <label class="dropzone" id="upload-dropzone">
+                <input type="file" id="upload-file" accept=".mp3,.wav,.m4a,.ogg,.flac,.webm,.aac,.opus,audio/*" required />
+                <span id="upload-file-label">Audiodatei hier ablegen oder klicken</span>
+              </label>
+              <input type="text" id="upload-title" placeholder="Optionaler Name (z. B. Jingle Bells)" />
+              <button type="submit" class="btn btn-primary">Hochladen &amp; konvertieren</button>
+            </form>
+          </div>
+
+          <div class="card">
+            <h3>🌐 MP3 / Audio per URL herunterladen</h3>
+            <p class="muted small">Direkter MP3-Link oder YouTube-/Audio-URL (via <code>yt-dlp</code>). Danach direkt im Editor zuschneiden.</p>
+            <form id="form-url-download" class="stack">
+              <input type="url" id="url-input" placeholder="https://… (MP3-Link oder YouTube-URL)" required />
+              <input type="text" id="url-title" placeholder="Optionaler Titel (sonst automatisch)" />
+              <button type="submit" class="btn btn-primary">Herunterladen &amp; importieren</button>
+            </form>
+          </div>
+        </div>
+
+        <div class="card mt-lg">
+          <div class="section-header compact">
+            <div>
+              <h3>🔎 Kostenlose Sounds suchen (MyInstants)</h3>
+              <p class="muted small">Kein Account nötig – direkt im Browser vorhören und mit einem Klick ins Studio importieren.</p>
+            </div>
+            <form id="form-myinstants" class="inline-form">
+              <input type="text" id="myinstants-query" placeholder="z. B. Christmas, Jingle Bells, Doorbell, Halloween…" />
+              <button type="submit" class="btn btn-primary">Suchen</button>
+            </form>
+          </div>
+          <div id="myinstants-results" class="myinstants-grid">
+            <div class="empty-state">Gib einen Suchbegriff ein (z. B. „Christmas“ oder „Doorbell“) und klicke auf Suchen.</div>
+          </div>
+        </div>
+
+        <div class="card mt-lg">
+          <div class="section-header compact">
+            <div>
+              <h3>🎧 Meine Sound-Bibliothek (<span id="local-sounds-count">0</span>)</h3>
+              <p class="muted small">Zuschneiden, Fades setzen, als fertige Protect-MP3 herunterladen oder direkt an UniFi Protect senden.</p>
+            </div>
+          </div>
+          <div id="local-sounds-list" class="sound-list"></div>
+        </div>
+      </section>
+
+      <!-- TAB 3: PRESETS & SCHEDULES -->
+      <section id="tab-schedules" class="tab-panel">
+        <div class="two-col">
+          <div class="card">
+            <div class="section-header compact">
+              <div>
+                <h3>🎛️ Klingelton-Presets</h3>
+                <p class="muted small">Kombiniere Chime-Ton + G6-Entry-Ton + Lautstärke als umschaltbares Profil (auch per HA-Automation via MQTT wählbar).</p>
+              </div>
+              <button id="btn-new-preset" class="btn btn-primary btn-sm">+ Neues Preset</button>
+            </div>
+            <div id="presets-list" class="stack mt-md"></div>
+          </div>
+
+          <div class="card">
+            <div class="section-header compact">
+              <div>
+                <h3>📅 Saison-Zeitpläne &amp; Ruhezeiten</h3>
+                <p class="muted small">Automatischer Wechsel nach Datumsbereich (jährlich wiederkehrend) oder Uhrzeit.</p>
+              </div>
+              <div class="btn-row">
+                <button id="btn-eval-schedules" class="btn btn-secondary btn-sm">Jetzt prüfen</button>
+                <button id="btn-new-schedule" class="btn btn-primary btn-sm">+ Neuer Zeitplan</button>
+              </div>
+            </div>
+            <div class="quick-templates mt-sm">
+              <span class="muted small">Schnellvorlagen:</span>
+              <button class="chip-btn" data-quick-schedule="christmas">🎄 Weihnachten (01.12.–26.12.)</button>
+              <button class="chip-btn" data-quick-schedule="halloween">🎃 Halloween (31.10.)</button>
+              <button class="chip-btn" data-quick-schedule="newyear">🎆 Silvester (31.12.–01.01.)</button>
+              <button class="chip-btn" data-quick-schedule="quiet">🌙 Nachtruhe (22:00–07:00)</button>
+            </div>
+            <div id="schedules-list" class="stack mt-md"></div>
+          </div>
+        </div>
+
+        <div class="card mt-lg">
+          <h3>📜 Aktivitätsprotokoll</h3>
+          <div id="logs-list" class="log-list"></div>
+        </div>
+      </section>
+
+      <!-- TAB 4: SETTINGS & DIAGNOSTICS -->
+      <section id="tab-settings" class="tab-panel">
+        <form id="form-settings" class="two-col">
+          <div class="card stack">
+            <h3>🛡️ UniFi Protect Verbindung</h3>
+            <p class="muted small">Alle Zugangsdaten werden ausschließlich lokal im Home-Assistant-Speicher (<code>/data</code>) abgelegt.</p>
+
+            <label class="field">
+              <span>UniFi Protect URL / IP</span>
+              <input type="text" id="cfg-protect-host" placeholder="https://192.168.1.1" />
+            </label>
+
+            <label class="checkbox-row">
+              <input type="checkbox" id="cfg-verify-ssl" />
+              <span>SSL-Zertifikat prüfen (bei lokaler UDM Pro meist deaktiviert lassen)</span>
+            </label>
+
+            <label class="field">
+              <span>Offizieller Protect Integration API-Key (<code>X-API-Key</code>) <span id="hint-api-key" class="tag"></span></span>
+              <input type="password" id="cfg-api-key" placeholder="Neuen API-Key eingeben (leer lassen zum Beibehalten)" autocomplete="off" />
+              <small class="muted">Erstellen in UniFi Protect: <em>Settings → Control Plane → Integrations → API Key</em> (offizielle API für Smart Chimes).</small>
+            </label>
+
+            <hr class="divider" />
+
+            <label class="field">
+              <span>Lokaler Protect-Benutzername (empfohlen für G6 Entry, Ringtone-Liste &amp; Auto-Upload)</span>
+              <input type="text" id="cfg-username" placeholder="z. B. chime-app (Local Access Only, Protect Admin)" autocomplete="username" />
+            </label>
+
+            <label class="field">
+              <span>Lokales Protect-Passwort <span id="hint-password" class="tag"></span></span>
+              <input type="password" id="cfg-password" placeholder="Passwort eingeben (leer lassen zum Beibehalten)" autocomplete="current-password" />
+            </label>
+
+            <details class="advanced-box">
+              <summary>Erweiterte Protect-Pfade (optional / Überschreibung)</summary>
+              <div class="stack mt-sm">
+                <label class="field">
+                  <span>G6 Entry / Türklingel Ton-Feldpfad (leer = automatische Erkennung)</span>
+                  <input type="text" id="cfg-doorbell-path" placeholder="z. B. speakerSettings.ringtoneId oder ringtoneId" />
+                </label>
+                <label class="field">
+                  <span>Eigener Upload-Endpoint (leer = automatische Erkennung)</span>
+                  <input type="text" id="cfg-upload-endpoint" placeholder="z. B. /proxy/protect/api/files/ringtones" />
+                </label>
+              </div>
+            </details>
+          </div>
+
+          <div class="card stack">
+            <h3>📡 Home Assistant MQTT &amp; Zeitplan</h3>
+            <p class="muted small">Erstellt automatisch Auswahl-Entitäten (<code>select</code>, <code>switch</code>, <code>button</code>) in Home Assistant via MQTT Discovery.</p>
+
+            <label class="checkbox-row">
+              <input type="checkbox" id="cfg-scheduler-enabled" />
+              <span>Automatische Saison-Zeitpläne aktiv</span>
+            </label>
+
+            <label class="field">
+              <span>Zeitzone</span>
+              <input type="text" id="cfg-timezone" placeholder="Europe/Berlin" />
+            </label>
+
+            <hr class="divider" />
+
+            <label class="checkbox-row">
+              <input type="checkbox" id="cfg-mqtt-enabled" />
+              <span>MQTT Discovery aktivieren</span>
+            </label>
+
+            <label class="checkbox-row">
+              <input type="checkbox" id="cfg-mqtt-auto" />
+              <span>Mosquitto Broker automatisch über Home Assistant Supervisor verbinden (empfohlen)</span>
+            </label>
+
+            <div id="mqtt-manual-fields" class="stack">
+              <div class="row-2">
+                <label class="field">
+                  <span>MQTT Host</span>
+                  <input type="text" id="cfg-mqtt-host" placeholder="core-mosquitto" />
+                </label>
+                <label class="field">
+                  <span>Port</span>
+                  <input type="number" id="cfg-mqtt-port" value="1883" />
+                </label>
+              </div>
+              <div class="row-2">
+                <label class="field">
+                  <span>MQTT Benutzer</span>
+                  <input type="text" id="cfg-mqtt-user" autocomplete="off" />
+                </label>
+                <label class="field">
+                  <span>MQTT Passwort <span id="hint-mqtt-pw" class="tag"></span></span>
+                  <input type="password" id="cfg-mqtt-pass" placeholder="leer lassen zum Beibehalten" autocomplete="off" />
+                </label>
+              </div>
+            </div>
+
+            <div class="btn-row mt-md">
+              <button type="submit" class="btn btn-primary">💾 Einstellungen speichern</button>
+              <button type="button" id="btn-test-sync" class="btn btn-secondary">🔌 Speichern &amp; Verbindung testen</button>
+            </div>
+          </div>
+        </form>
+
+        <div class="card mt-lg">
+          <div class="section-header compact">
+            <div>
+              <h3>🩺 UniFi Protect API-Diagnose (bereinigt)</h3>
+              <p class="muted small">Prüft deine Protect-Version, Chime-Felder, G6-Entry-Audiofelder und verfügbare Ringtone-Endpoints. Passwörter, Tokens, IPs und MAC-Adressen werden automatisch unkenntlich gemacht.</p>
+            </div>
+            <div class="btn-row">
+              <button id="btn-run-diag" class="btn btn-primary btn-sm">🔍 API-Diagnose starten</button>
+              <button id="btn-copy-diag" class="btn btn-secondary btn-sm hidden">📋 Kopieren</button>
+            </div>
+          </div>
+          <pre id="diag-output" class="code-box">Noch nicht ausgeführt.</pre>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- MODAL: WAVEFORM AUDIO EDITOR -->
+  <div id="modal-editor" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h3>✂️ Audio-Editor &amp; Protect-Konverter</h3>
+        <button class="icon-btn" data-close-modal="modal-editor">✕</button>
+      </div>
+      <div class="modal-body stack">
+        <label class="field">
+          <span>Ton-Name (für Protect &amp; Bibliothek)</span>
+          <input type="text" id="ed-name" />
+        </label>
+
+        <div class="waveform-wrap">
+          <canvas id="waveform-canvas" width="900" height="160"></canvas>
+          <div class="waveform-hint muted small">Tipp: Klicke oder ziehe im Wellenform-Diagramm, um Start und Ende auszuwählen.</div>
+        </div>
+
+        <div class="row-4">
+          <label class="field">
+            <span>Start (Sek.)</span>
+            <input type="number" id="ed-start" step="0.1" min="0" value="0" />
+          </label>
+          <label class="field">
+            <span>Ende (Sek.)</span>
+            <input type="number" id="ed-end" step="0.1" min="0.1" value="5" />
+          </label>
+          <label class="field">
+            <span>Fade-In (Sek.)</span>
+            <input type="number" id="ed-fade-in" step="0.1" min="0" max="5" value="0" />
+          </label>
+          <label class="field">
+            <span>Fade-Out (Sek.)</span>
+            <input type="number" id="ed-fade-out" step="0.1" min="0" max="5" value="0.2" />
+          </label>
+        </div>
+
+        <div class="row-2 align-center">
+          <label class="field">
+            <span>Lautstärke-Anpassung: <strong id="ed-vol-label">0.0 dB</strong></span>
+            <input type="range" id="ed-volume" min="-12" max="12" step="0.5" value="0" />
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" id="ed-normalize" />
+            <span>Lautstärke automatisch normalisieren (EBU R128)</span>
+          </label>
+        </div>
+
+        <div id="ed-meta-bar" class="info-bar"></div>
+      </div>
+      <div class="modal-footer">
+        <div class="btn-row">
+          <button type="button" id="btn-ed-preview" class="btn btn-secondary">▶ Ausschnitt vorhören</button>
+          <button type="button" id="btn-ed-stop" class="btn btn-secondary">⏹ Stop</button>
+        </div>
+        <div class="btn-row">
+          <button type="button" id="btn-ed-save" class="btn btn-primary">💾 Rendern &amp; Speichern</button>
+          <a id="btn-ed-download" class="btn btn-secondary" download>⬇ MP3 laden</a>
+          <button type="button" id="btn-ed-push" class="btn btn-success">☁️ Zu Protect hochladen</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: PRESET EDITOR -->
+  <div id="modal-preset" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="preset-modal-title">Neues Preset</h3>
+        <button class="icon-btn" data-close-modal="modal-preset">✕</button>
+      </div>
+      <form id="form-preset" class="modal-body stack">
+        <input type="hidden" id="pr-id" />
+        <div class="row-2">
+          <label class="field">
+            <span>Preset-Name</span>
+            <input type="text" id="pr-name" placeholder="z. B. Weihnachten" required />
+          </label>
+          <label class="field">
+            <span>Icon / Emoji</span>
+            <input type="text" id="pr-icon" value="🎄" maxlength="4" />
+          </label>
+        </div>
+        <label class="field">
+          <span>Beschreibung (optional)</span>
+          <input type="text" id="pr-desc" placeholder="Weihnachtlicher Klingelton für Advent &amp; Feiertage" />
+        </label>
+        <label class="checkbox-row">
+          <input type="checkbox" id="pr-default" />
+          <span>Als Standard-Preset verwenden (greift immer, wenn kein Zeitplan aktiv ist)</span>
+        </label>
+        <div id="pr-devices-builder" class="stack"></div>
+        <div class="modal-footer-inline">
+          <button type="button" class="btn btn-secondary" data-close-modal="modal-preset">Abbrechen</button>
+          <button type="submit" class="btn btn-primary">Preset speichern</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: SCHEDULE EDITOR -->
+  <div id="modal-schedule" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="schedule-modal-title">Neuer Zeitplan</h3>
+        <button class="icon-btn" data-close-modal="modal-schedule">✕</button>
+      </div>
+      <form id="form-schedule" class="modal-body stack">
+        <input type="hidden" id="sc-id" />
+        <div class="row-2">
+          <label class="field">
+            <span>Name</span>
+            <input type="text" id="sc-name" placeholder="z. B. Weihnachten" required />
+          </label>
+          <label class="field">
+            <span>Ziel-Preset</span>
+            <select id="sc-preset" required></select>
+          </label>
+        </div>
+
+        <label class="checkbox-row">
+          <input type="checkbox" id="sc-recurring" checked />
+          <span>Jährlich wiederkehrend (MM-TT, z. B. 12-01 bis 12-26)</span>
+        </label>
+
+        <div class="row-2">
+          <label class="field">
+            <span>Startdatum (MM-TT oder JJJJ-MM-TT, leer = immer)</span>
+            <input type="text" id="sc-start-date" placeholder="12-01" />
+          </label>
+          <label class="field">
+            <span>Enddatum (MM-TT oder JJJJ-MM-TT, leer = immer)</span>
+            <input type="text" id="sc-end-date" placeholder="12-26" />
+          </label>
+        </div>
+
+        <div class="row-2">
+          <label class="field">
+            <span>Start-Uhrzeit (optional, z. B. 22:00)</span>
+            <input type="time" id="sc-start-time" />
+          </label>
+          <label class="field">
+            <span>End-Uhrzeit (optional, z. B. 07:00)</span>
+            <input type="time" id="sc-end-time" />
+          </label>
+        </div>
+
+        <div class="row-2">
+          <label class="field">
+            <span>Priorität (höher gewinnt bei Überschneidung)</span>
+            <input type="number" id="sc-priority" value="20" min="1" max="100" />
+          </label>
+          <label class="checkbox-row align-end">
+            <input type="checkbox" id="sc-enabled" checked />
+            <span>Zeitplan aktiviert</span>
+          </label>
+        </div>
+
+        <div class="modal-footer-inline">
+          <button type="button" class="btn btn-secondary" data-close-modal="modal-schedule">Abbrechen</button>
+          <button type="submit" class="btn btn-primary">Zeitplan speichern</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+  <audio id="quick-audio-player" hidden></audio>
+
+  <script src="static/app.js"></script>
+</body>
+</html>
