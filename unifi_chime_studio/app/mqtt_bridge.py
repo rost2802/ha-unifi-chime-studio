@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 import paho.mqtt.client as mqtt
 
+from . import APP_VERSION
 from .config_store import ConfigStore
 from .protect_client import UniFiProtectClient
 from .scheduler import PresetScheduler
@@ -41,6 +42,7 @@ class MqttBridge:
         self._ringtone_id_to_name: dict[str, str] = {}
         self._preset_name_to_id: dict[str, str] = {}
         self._preset_id_to_name: dict[str, str] = {}
+        self._published_discovery_topics: set[str] = set()
 
     @property
     def status(self) -> dict[str, Any]:
@@ -162,20 +164,25 @@ class MqttBridge:
         body = json.dumps(payload, ensure_ascii=False) if isinstance(payload, (dict, list)) else str(payload)
         self._client.publish(topic, body, retain=retain)
 
+    def _pub_discovery(self, topic: str, payload: dict[str, Any], active_topics: set[str]) -> None:
+        active_topics.add(topic)
+        self._pub(topic, payload, retain=True)
+
     async def publish_discovery_and_state(self) -> None:
         if not self._client or not self._connected:
             return
 
         cfg = self.store.get_settings()
-        state = self.store.get_state()
         prefix = cfg.get("mqtt_topic_prefix", "unifi_chime_studio")
         disc = cfg.get("mqtt_discovery_prefix", "homeassistant")
 
-        devices_cache = state.get("devices_cache") or {}
+        devices_cache = self.store.get_devices()
         chimes = devices_cache.get("chimes") or []
         doorbells = devices_cache.get("doorbells") or []
-        ringtones = state.get("ringtone_cache") or []
-        presets = state.get("presets") or []
+        ringtones = self.store.get_ringtones()
+        presets = self.store.list_presets()
+        schedules = self.store.list_schedules()
+        active_status = self.store.get_active_status()
 
         # Build clean unique option labels for ringtones & presets (map ALL dual IDs -> label)
         self._ringtone_name_to_id = {}
@@ -213,12 +220,13 @@ class MqttBridge:
             "name": "UniFi Chime Studio",
             "manufacturer": "UniFi Chime Studio",
             "model": "Home Assistant App",
-            "sw_version": "1.2.1",
+            "sw_version": APP_VERSION,
         }
         avail = f"{prefix}/availability"
+        active_topics: set[str] = set()
 
         # 1. Global Switch: Zeitpläne aktiv
-        self._pub(
+        self._pub_discovery(
             f"{disc}/switch/unifi_chime_studio/schedules_enabled/config",
             {
                 "name": "Zeitpläne aktiv",
@@ -231,6 +239,7 @@ class MqttBridge:
                 "icon": "mdi:calendar-clock",
                 "device": hub_device,
             },
+            active_topics,
         )
         self._pub(
             f"{prefix}/state/schedules_enabled",
@@ -239,7 +248,7 @@ class MqttBridge:
 
         # 2. Global Select: Aktives Preset
         if preset_options:
-            self._pub(
+            self._pub_discovery(
                 f"{disc}/select/unifi_chime_studio/active_preset/config",
                 {
                     "name": "Aktives Preset",
@@ -251,13 +260,14 @@ class MqttBridge:
                     "icon": "mdi:music-box-multiple",
                     "device": hub_device,
                 },
+                active_topics,
             )
-            active_pid = state.get("active_preset_id")
+            active_pid = active_status.get("active_preset_id")
             if active_pid and active_pid in self._preset_id_to_name:
                 self._pub(f"{prefix}/state/active_preset", self._preset_id_to_name[active_pid])
 
         # 3. Global Sensor: Aktiver Zeitplan
-        self._pub(
+        self._pub_discovery(
             f"{disc}/sensor/unifi_chime_studio/active_schedule/config",
             {
                 "name": "Aktiver Zeitplan",
@@ -267,10 +277,11 @@ class MqttBridge:
                 "icon": "mdi:calendar-star",
                 "device": hub_device,
             },
+            active_topics,
         )
-        active_sid = state.get("active_schedule_id")
+        active_sid = active_status.get("active_schedule_id")
         sched_name = "Keiner (Standard)"
-        for sc in state.get("schedules") or []:
+        for sc in schedules:
             if sc.get("id") == active_sid:
                 sched_name = sc.get("name") or sched_name
                 break
@@ -288,7 +299,7 @@ class MqttBridge:
                 "via_device": "unifi_chime_studio_hub",
             }
             if rt_options:
-                self._pub(
+                self._pub_discovery(
                     f"{disc}/select/unifi_chime_studio/chime_{cslug}_tone/config",
                     {
                         "name": "Klingelton",
@@ -300,13 +311,14 @@ class MqttBridge:
                         "icon": "mdi:bell-ring",
                         "device": ch_device,
                     },
+                    active_topics,
                 )
                 rs = ch.get("ring_settings") or []
                 cur_rt = rs[0].get("ringtoneId") if rs else None
                 if cur_rt and cur_rt in self._ringtone_id_to_name:
                     self._pub(f"{prefix}/state/chime/{cid}/tone", self._ringtone_id_to_name[cur_rt])
 
-            self._pub(
+            self._pub_discovery(
                 f"{disc}/button/unifi_chime_studio/chime_{cslug}_test/config",
                 {
                     "name": "Klingelton testen",
@@ -316,6 +328,7 @@ class MqttBridge:
                     "icon": "mdi:play-circle",
                     "device": ch_device,
                 },
+                active_topics,
             )
 
         # 5. Per-Doorbell (e.g., G6 Entry) Ringtone Select (when detected or custom field configured)
@@ -333,7 +346,7 @@ class MqttBridge:
                 "via_device": "unifi_chime_studio_hub",
             }
             if rt_options:
-                self._pub(
+                self._pub_discovery(
                     f"{disc}/select/unifi_chime_studio/doorbell_{dslug}_tone/config",
                     {
                         "name": "Türklingel-Ton",
@@ -345,10 +358,17 @@ class MqttBridge:
                         "icon": "mdi:doorbell-video",
                         "device": db_device,
                     },
+                    active_topics,
                 )
                 cur_rt = tc.get("current_ringtone_id")
                 if cur_rt and cur_rt in self._ringtone_id_to_name:
                     self._pub(f"{prefix}/state/doorbell/{did}/tone", self._ringtone_id_to_name[cur_rt])
+
+        # Retire removed discovery entities (Home Assistant removes entities on empty retained config)
+        stale_topics = self._published_discovery_topics - active_topics
+        for stale in stale_topics:
+            self._pub(stale, "", retain=True)
+        self._published_discovery_topics = active_topics
 
     async def _handle_command(self, topic: str, payload: str) -> None:
         prefix = self.store.get_settings().get("mqtt_topic_prefix", "unifi_chime_studio")

@@ -2,6 +2,9 @@
 
 const state = {
   overview: null,
+  settingsDirty: false,
+  quickPlayBtn: null,
+  quickPlayOriginalText: "",
   editor: {
     sound: null,
     audioCtx: null,
@@ -9,6 +12,7 @@ const state = {
     sourceNode: null,
     dragging: false,
     dragStartSec: 0,
+    loadSeq: 0,
   },
   lastDiagJson: "",
 };
@@ -54,6 +58,20 @@ function toast(msg, type = "info", duration = 4200) {
   setTimeout(() => el.remove(), duration);
 }
 
+async function withBusyButton(btn, busyText, fn) {
+  if (!btn) return fn();
+  if (btn.disabled) return undefined;
+  const origText = btn.textContent;
+  btn.disabled = true;
+  if (busyText) btn.textContent = busyText;
+  try {
+    return await fn();
+  } finally {
+    btn.disabled = false;
+    if (busyText) btn.textContent = origText;
+  }
+}
+
 async function apiFetch(path, options = {}) {
   const resp = await fetch(path, options);
   let data = null;
@@ -64,10 +82,54 @@ async function apiFetch(path, options = {}) {
     data = await resp.text();
   }
   if (!resp.ok) {
-    const detail = (data && data.detail) || (typeof data === "string" ? data : `HTTP ${resp.status}`);
+    let detail = `HTTP ${resp.status}`;
+    if (data && typeof data === "object") {
+      if (Array.isArray(data.detail)) {
+        detail = data.detail.map((d) => d.msg || JSON.stringify(d)).join(" | ");
+      } else if (data.detail) {
+        detail = String(data.detail);
+      }
+    } else if (typeof data === "string" && data.trim()) {
+      detail = data.trim();
+    }
     throw new Error(detail);
   }
   return data;
+}
+
+/* ---------------- Audio Coordination ---------------- */
+
+function stopQuickAudio() {
+  const audio = $("#quick-audio-player");
+  if (audio) {
+    audio.pause();
+    audio.currentTime = 0;
+  }
+  if (state.quickPlayBtn) {
+    state.quickPlayBtn.textContent = state.quickPlayOriginalText;
+    state.quickPlayBtn = null;
+    state.quickPlayOriginalText = "";
+  }
+}
+
+function toggleQuickAudio(btn, srcUrl) {
+  const audio = $("#quick-audio-player");
+  if (!audio) return;
+  // Clicking the currently playing button stops playback
+  if (state.quickPlayBtn === btn && !audio.paused) {
+    stopQuickAudio();
+    return;
+  }
+  stopEditorAudio();
+  stopQuickAudio();
+  state.quickPlayBtn = btn;
+  state.quickPlayOriginalText = btn.textContent;
+  btn.textContent = btn.classList.contains("btn-preview-url") ? "⏹" : "⏹ Stop";
+  audio.src = srcUrl;
+  audio.play().catch(() => {
+    stopQuickAudio();
+    toast("Browser konnte Vorschau nicht abspielen.", "warning");
+  });
 }
 
 /* ---------------- Tabs & Modals ---------------- */
@@ -83,21 +145,29 @@ function openModal(id) {
 
 function closeModal(id) {
   $(`#${id}`).classList.add("hidden");
-  if (id === "modal-editor") stopEditorAudio();
+  if (id === "modal-editor") {
+    state.editor.loadSeq += 1;
+    state.editor.dragging = false;
+    stopEditorAudio();
+  }
+}
+
+function closeAllOpenModals() {
+  $$(".modal:not(.hidden)").forEach((m) => closeModal(m.id));
 }
 
 /* ---------------- Load & Render Overview ---------------- */
 
-async function loadOverview() {
+async function loadOverview(forceSettingsRender = false) {
   try {
     state.overview = await apiFetch("api/overview");
-    renderAll();
+    renderAll(forceSettingsRender);
   } catch (err) {
     toast(`Laden fehlgeschlagen: ${err.message}`, "error");
   }
 }
 
-function renderAll() {
+function renderAll(forceSettingsRender = false) {
   const ov = state.overview;
   if (!ov) return;
 
@@ -128,7 +198,7 @@ function renderAll() {
     mqttBadge.textContent = "MQTT: Aus";
   } else if (ov.mqtt.connected) {
     mqttBadge.className = "status-pill ok";
-    mqttBadge.textContent = `MQTT: Verbunden`;
+    mqttBadge.textContent = "MQTT: Verbunden";
     mqttBadge.title = ov.mqtt.broker || "";
   } else {
     mqttBadge.className = "status-pill warn";
@@ -139,7 +209,9 @@ function renderAll() {
   renderDevices(chimes, doorbells, ringtones, ov);
   renderSounds(ov.sounds || []);
   renderPresetsAndSchedules(ov);
-  renderSettingsForm(cfg);
+  if (forceSettingsRender || !state.settingsDirty) {
+    renderSettingsForm(cfg);
+  }
   renderLogs(ov.logs || []);
 }
 
@@ -168,7 +240,7 @@ function ringtoneOptionsHtml(ringtones, selectedId, target = "chime") {
 }
 
 function renderDevices(chimes, doorbells, ringtones, ov) {
-  // Active preset pill
+  // Active preset pill + direct "Zurück zu Zeitplan" button when manual override is active
   const activePreset = (ov.presets || []).find((p) => p.id === ov.active_preset_id);
   const activeSchedule = (ov.schedules || []).find((s) => s.id === ov.active_schedule_id);
   const modeSuffix = ov.manual_override
@@ -176,9 +248,12 @@ function renderDevices(chimes, doorbells, ringtones, ov) {
     : activeSchedule
       ? ` (${activeSchedule.name})`
       : "";
+  const resumeBtn = ov.manual_override
+    ? `<button type="button" class="btn btn-secondary btn-sm btn-resume-schedule" title="Manuelle Überschreibung beenden und aktiven Zeitplan bzw. Standard anwenden">↺ Zurück zu Zeitplan</button>`
+    : "";
   $("#active-preset-summary").innerHTML = activePreset
-    ? `<span class="status-pill ${ov.manual_override ? "warn" : "ok"}">${esc(activePreset.icon || "🎵")} Aktiv: ${esc(activePreset.name)}${esc(modeSuffix)}</span>`
-    : `<span class="status-pill neutral">Kein aktives Preset</span>`;
+    ? `<span class="status-pill ${ov.manual_override ? "warn" : "ok"}">${esc(activePreset.icon || "🎵")} Aktiv: ${esc(activePreset.name)}${esc(modeSuffix)}</span>${resumeBtn}`
+    : `<span class="status-pill neutral">Kein aktives Preset</span>${resumeBtn}`;
 
   // Chimes
   const chimesGrid = $("#chimes-grid");
@@ -250,7 +325,7 @@ function renderDevices(chimes, doorbells, ringtones, ov) {
             </div>
             <div class="stack">
               <label class="field">
-                <span>Besucherton / Klingelton an der Türklingel (UniFi Protect)</span>
+                <span>Türklingelton (Browser) / Besucherton (iOS-App)</span>
                 <select class="db-tone-select">
                   <option value="">— Ton unverändert lassen —</option>
                   ${ringtoneOptionsHtml(ringtones, tc.current_ringtone_id || "", "doorbell")}
@@ -336,12 +411,30 @@ function renderSounds(sounds) {
     .join("");
 }
 
-/* ---------------- Waveform Editor ---------------- */
+/* ---------------- Waveform Editor (Retina + Pointer/Touch) ---------------- */
+
+function prepareWaveformCanvas() {
+  const canvas = $("#waveform-canvas");
+  const rect = canvas.getBoundingClientRect();
+  const cssW = Math.max(240, Math.round(rect.width || 900));
+  const cssH = Math.max(120, Math.round(rect.height || 150));
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { canvas, ctx, w: cssW, h: cssH };
+}
 
 async function openWaveformEditor(soundId) {
   const sound = (state.overview.sounds || []).find((s) => s.id === soundId);
   if (!sound) return;
+  const seq = ++state.editor.loadSeq;
   state.editor.sound = sound;
+  state.editor.audioBuffer = null;
+  stopQuickAudio();
   stopEditorAudio();
 
   $("#ed-name").value = sound.name || "";
@@ -356,22 +449,26 @@ async function openWaveformEditor(soundId) {
   updateEditorMetaBar(sound);
   openModal("modal-editor");
 
-  // Decode raw audio in browser for waveform visualization
-  const canvas = $("#waveform-canvas");
-  const ctx = canvas.getContext("2d");
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const { ctx, w, h } = prepareWaveformCanvas();
+  ctx.clearRect(0, 0, w, h);
   ctx.fillStyle = "#94a3b8";
   ctx.font = "14px sans-serif";
-  ctx.fillText("Lade Wellenform…", 20, 80);
+  ctx.fillText("Lade Wellenform…", 20, h / 2);
 
   try {
     const resp = await fetch(`api/sounds/${sound.id}/stream?raw=true`);
+    if (!resp.ok) {
+      throw new Error(`Audio-Stream fehlgeschlagen (HTTP ${resp.status})`);
+    }
     const buf = await resp.arrayBuffer();
+    if (seq !== state.editor.loadSeq) return;
     if (!state.editor.audioCtx) {
       state.editor.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     }
-    state.editor.audioBuffer = await state.editor.audioCtx.decodeAudioData(buf);
-    const total = state.editor.audioBuffer.duration;
+    const decoded = await state.editor.audioCtx.decodeAudioData(buf);
+    if (seq !== state.editor.loadSeq) return;
+    state.editor.audioBuffer = decoded;
+    const total = decoded.duration;
     $("#ed-start").max = total.toFixed(2);
     $("#ed-end").max = total.toFixed(2);
     if (Number($("#ed-end").value) > total || Number($("#ed-end").value) <= 0) {
@@ -379,9 +476,12 @@ async function openWaveformEditor(soundId) {
     }
     drawWaveform();
   } catch (err) {
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = "#fca5a5";
-    ctx.fillText(`Wellenform konnte nicht geladen werden: ${err.message}`, 20, 80);
+    if (seq !== state.editor.loadSeq) return;
+    const { ctx: errCtx, w: ew, h: eh } = prepareWaveformCanvas();
+    errCtx.clearRect(0, 0, ew, eh);
+    errCtx.fillStyle = "#fca5a5";
+    errCtx.font = "13px sans-serif";
+    errCtx.fillText(`Wellenform konnte nicht geladen werden: ${err.message}`, 16, eh / 2);
   }
 }
 
@@ -395,13 +495,10 @@ function updateEditorMetaBar(sound) {
 }
 
 function drawWaveform() {
-  const canvas = $("#waveform-canvas");
-  const ctx = canvas.getContext("2d");
   const buf = state.editor.audioBuffer;
   if (!buf) return;
 
-  const w = canvas.width;
-  const h = canvas.height;
+  const { ctx, w, h } = prepareWaveformCanvas();
   ctx.clearRect(0, 0, w, h);
 
   const data = buf.getChannelData(0);
@@ -453,6 +550,7 @@ function drawWaveform() {
 function stopEditorAudio() {
   if (state.editor.sourceNode) {
     try {
+      state.editor.sourceNode.onended = null;
       state.editor.sourceNode.stop();
     } catch {}
     state.editor.sourceNode = null;
@@ -460,6 +558,7 @@ function stopEditorAudio() {
 }
 
 function previewEditorSelection() {
+  stopQuickAudio();
   stopEditorAudio();
   const buf = state.editor.audioBuffer;
   const ac = state.editor.audioCtx;
@@ -492,6 +591,11 @@ function previewEditorSelection() {
 
   src.connect(gain);
   gain.connect(ac.destination);
+  src.onended = () => {
+    if (state.editor.sourceNode === src) {
+      state.editor.sourceNode = null;
+    }
+  };
   src.start(now, start, dur);
   state.editor.sourceNode = src;
 }
@@ -612,7 +716,7 @@ function openPresetModal(preset = null) {
           <strong>🚪 Türklingel: ${esc(db.name)}</strong>
           <div class="stack mt-sm">
             <label class="field">
-              <span>Besucherton / Türklingel-Ton außen (optional)</span>
+              <span>Türklingelton (Browser) / Besucherton (iOS-App) – optional</span>
               <select class="pr-db-tone">
                 <option value="">— Nicht ändern —</option>
                 ${ringtoneOptionsHtml(ringtones, existing.ringtone_id || "", "doorbell")}
@@ -697,6 +801,7 @@ function renderSettingsForm(cfg) {
   $("#cfg-mqtt-pass").value = "";
   $("#hint-mqtt-pw").textContent = cfg.has_mqtt_password ? "Gespeichert" : "";
   $("#mqtt-manual-fields").classList.toggle("hidden", $("#cfg-mqtt-auto").checked);
+  state.settingsDirty = false;
 }
 
 function renderLogs(logs) {
@@ -743,95 +848,147 @@ async function saveSettings(andSync = false) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
+  state.settingsDirty = false;
   toast("Einstellungen gespeichert.", "success");
 
   if (andSync) {
     await triggerProtectSync();
   } else {
-    await loadOverview();
+    await loadOverview(true);
   }
 }
 
 async function triggerProtectSync() {
   const btn = $("#btn-sync");
-  btn.disabled = true;
-  btn.textContent = "↻ Synchronisiere…";
-  try {
-    const res = await apiFetch("api/protect/sync", { method: "POST" });
-    if (res.errors && res.errors.length) {
-      toast(`Sync mit Hinweisen: ${res.errors.join(" | ")}`, "warning", 6500);
-    } else {
-      toast(
-        `Verbunden! ${(res.chimes || []).length} Chime(s), ${(res.doorbells || []).length} Klingel(n), ${(res.ringtones || []).length} Töne geladen.`,
-        "success"
-      );
+  await withBusyButton(btn, "↻ Synchronisiere…", async () => {
+    try {
+      const res = await apiFetch("api/protect/sync", { method: "POST" });
+      if (res.errors && res.errors.length) {
+        toast(`Sync mit Hinweisen: ${res.errors.join(" | ")}`, "warning", 6500);
+      } else {
+        toast(
+          `Verbunden! ${(res.chimes || []).length} Chime(s), ${(res.doorbells || []).length} Klingel(n), ${(res.ringtones || []).length} Töne geladen.`,
+          "success"
+        );
+      }
+      await loadOverview();
+    } catch (err) {
+      toast(`Sync fehlgeschlagen: ${err.message}`, "error", 6000);
     }
-    await loadOverview();
-  } catch (err) {
-    toast(`Sync fehlgeschlagen: ${err.message}`, "error", 6000);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "↻ Mit Protect synchronisieren";
-  }
+  });
 }
 
-async function pushSoundToProtect(soundId) {
-  toast("Lade MP3 zu UniFi Protect hoch…", "info", 2500);
-  try {
-    const res = await apiFetch(`api/sounds/${soundId}/push-protect`, { method: "POST" });
-    if (res.success) {
-      toast(`MP3 direkt nach UniFi Protect hochgeladen (${res.endpoint})!`, "success", 5000);
-      await loadOverview();
-    } else {
-      toast(res.message || "Direkt-Upload nicht akzeptiert – bitte MP3-Export nutzen.", "warning", 8000);
+async function pushSoundToProtect(soundId, triggerBtn = null) {
+  await withBusyButton(triggerBtn, "☁️ Lade hoch…", async () => {
+    toast("Lade MP3 zu UniFi Protect hoch…", "info", 2500);
+    try {
+      const res = await apiFetch(`api/sounds/${soundId}/push-protect`, { method: "POST" });
+      if (res.success) {
+        toast(`MP3 direkt nach UniFi Protect hochgeladen (${res.endpoint})!`, "success", 5000);
+        await loadOverview();
+      } else {
+        toast(res.message || "Direkt-Upload nicht akzeptiert – bitte MP3-Export nutzen.", "warning", 8000);
+      }
+    } catch (err) {
+      toast(`Upload fehlgeschlagen: ${err.message}`, "error", 6000);
     }
-  } catch (err) {
-    toast(`Upload fehlgeschlagen: ${err.message}`, "error", 6000);
-  }
+  });
+}
+
+async function evaluateSchedulesNow(triggerBtn = null) {
+  await withBusyButton(triggerBtn, "Prüfe…", async () => {
+    try {
+      const res = await apiFetch("api/schedules/evaluate?force=true", { method: "POST" });
+      if (res.skipped) toast(`Übersprungen (${res.reason})`, "info");
+      else toast("Zeitpläne geprüft & passendes Preset angewendet!", "success");
+      await loadOverview();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
 }
 
 document.addEventListener("DOMContentLoaded", () => {
-  // Tab navigation
+  // Quick audio ended cleanup
+  const quickAudio = $("#quick-audio-player");
+  if (quickAudio) {
+    quickAudio.addEventListener("ended", stopQuickAudio);
+    quickAudio.addEventListener("error", stopQuickAudio);
+  }
+
+  // Tab navigation & modal close controls
   $$(".tab").forEach((btn) => btn.addEventListener("click", () => switchTab(btn.dataset.tab)));
   $$("[data-goto-tab]").forEach((btn) => btn.addEventListener("click", () => switchTab(btn.dataset.gotoTab)));
   $$("[data-close-modal]").forEach((btn) => btn.addEventListener("click", () => closeModal(btn.dataset.closeModal)));
+
+  // Close modal on backdrop click or Escape key
+  $$(".modal").forEach((modal) => {
+    modal.addEventListener("click", (e) => {
+      if (e.target === modal) closeModal(modal.id);
+    });
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeAllOpenModals();
+  });
+
+  // Redraw waveform cleanly on window/orientation resize
+  window.addEventListener("resize", () => {
+    if (!$("#modal-editor").classList.contains("hidden") && state.editor.audioBuffer) {
+      drawWaveform();
+    }
+  });
 
   $("#btn-sync").addEventListener("click", triggerProtectSync);
   $("#cfg-mqtt-auto").addEventListener("change", () => {
     $("#mqtt-manual-fields").classList.toggle("hidden", $("#cfg-mqtt-auto").checked);
   });
 
+  // Track unsaved edits in Settings form
+  $("#form-settings").addEventListener("input", () => {
+    state.settingsDirty = true;
+  });
+  $("#form-settings").addEventListener("change", () => {
+    state.settingsDirty = true;
+  });
+
   // Settings form
   $("#form-settings").addEventListener("submit", async (e) => {
     e.preventDefault();
-    try {
-      await saveSettings(false);
-    } catch (err) {
-      toast(err.message, "error");
-    }
+    const btn = e.target.querySelector("button[type=submit]");
+    await withBusyButton(btn, "Speichere…", async () => {
+      try {
+        await saveSettings(false);
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
   });
   $("#btn-test-sync").addEventListener("click", async () => {
-    try {
-      await saveSettings(true);
-    } catch (err) {
-      toast(err.message, "error");
-    }
+    await withBusyButton($("#btn-test-sync"), "Verbinde…", async () => {
+      try {
+        await saveSettings(true);
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
   });
 
   // Diagnostics
   $("#btn-run-diag").addEventListener("click", async () => {
-    const out = $("#diag-output");
-    out.textContent = "Führe bereinigte Protect API-Diagnose aus…";
-    try {
-      const diag = await apiFetch("api/protect/diagnostics");
-      state.lastDiagJson = JSON.stringify(diag, null, 2);
-      out.textContent = state.lastDiagJson;
-      $("#btn-copy-diag").classList.remove("hidden");
-      toast("API-Diagnose abgeschlossen.", "success");
-    } catch (err) {
-      out.textContent = `Fehler: ${err.message}`;
-      toast(err.message, "error");
-    }
+    await withBusyButton($("#btn-run-diag"), "Prüfe…", async () => {
+      const out = $("#diag-output");
+      out.textContent = "Führe bereinigte Protect API-Diagnose aus…";
+      try {
+        const diag = await apiFetch("api/protect/diagnostics");
+        state.lastDiagJson = JSON.stringify(diag, null, 2);
+        out.textContent = state.lastDiagJson;
+        $("#btn-copy-diag").classList.remove("hidden");
+        toast("API-Diagnose abgeschlossen.", "success");
+      } catch (err) {
+        out.textContent = `Fehler: ${err.message}`;
+        toast(err.message, "error");
+      }
+    });
   });
   $("#btn-copy-diag").addEventListener("click", async () => {
     try {
@@ -871,19 +1028,18 @@ document.addEventListener("DOMContentLoaded", () => {
     fd.append("file", f);
     if ($("#upload-title").value.trim()) fd.append("title", $("#upload-title").value.trim());
     const btn = e.target.querySelector("button[type=submit]");
-    btn.disabled = true;
-    try {
-      const created = await apiFetch("api/sounds/upload", { method: "POST", body: fd });
-      toast(`'${created.name}' importiert!`, "success");
-      e.target.reset();
-      $("#upload-file-label").textContent = "Audiodatei hier ablegen oder klicken";
-      await loadOverview();
-      openWaveformEditor(created.id);
-    } catch (err) {
-      toast(err.message, "error", 6000);
-    } finally {
-      btn.disabled = false;
-    }
+    await withBusyButton(btn, "Konvertiere…", async () => {
+      try {
+        const created = await apiFetch("api/sounds/upload", { method: "POST", body: fd });
+        toast(`'${created.name}' importiert!`, "success");
+        e.target.reset();
+        $("#upload-file-label").textContent = "Audiodatei hier ablegen oder klicken";
+        await loadOverview();
+        openWaveformEditor(created.id);
+      } catch (err) {
+        toast(err.message, "error", 6000);
+      }
+    });
   });
 
   // URL / yt-dlp download
@@ -892,24 +1048,21 @@ document.addEventListener("DOMContentLoaded", () => {
     const url = $("#url-input").value.trim();
     const title = $("#url-title").value.trim() || null;
     const btn = e.target.querySelector("button[type=submit]");
-    btn.disabled = true;
-    btn.textContent = "Lade herunter…";
-    try {
-      const created = await apiFetch("api/sounds/download-url", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url, title }),
-      });
-      toast(`'${created.name}' heruntergeladen & konvertiert!`, "success");
-      e.target.reset();
-      await loadOverview();
-      openWaveformEditor(created.id);
-    } catch (err) {
-      toast(err.message, "error", 7000);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = "Herunterladen & importieren";
-    }
+    await withBusyButton(btn, "Lade herunter…", async () => {
+      try {
+        const created = await apiFetch("api/sounds/download-url", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url, title }),
+        });
+        toast(`'${created.name}' heruntergeladen & konvertiert!`, "success");
+        e.target.reset();
+        await loadOverview();
+        openWaveformEditor(created.id);
+      } catch (err) {
+        toast(err.message, "error", 7000);
+      }
+    });
   });
 
   // MyInstants search
@@ -917,32 +1070,35 @@ document.addEventListener("DOMContentLoaded", () => {
     e.preventDefault();
     const q = $("#myinstants-query").value.trim();
     const grid = $("#myinstants-results");
-    grid.innerHTML = `<div class="empty-state">Suche auf MyInstants…</div>`;
-    try {
-      const items = await apiFetch(`api/sounds/myinstants?q=${encodeURIComponent(q)}`);
-      if (!items.length) {
-        grid.innerHTML = `<div class="empty-state">Keine Treffer für „${esc(q)}“ gefunden.</div>`;
-        return;
-      }
-      grid.innerHTML = items
-        .map(
-          (item) => `
-          <div class="instant-item">
-            <div class="instant-title">${esc(item.title)}</div>
-            <div class="btn-row">
-              <button class="btn btn-secondary btn-sm btn-preview-url" data-url="${esc(item.mp3_url)}">▶</button>
-              <button class="btn btn-primary btn-sm btn-import-url" data-url="${esc(item.mp3_url)}" data-title="${esc(item.title)}">+ Ins Studio</button>
+    const btn = e.target.querySelector("button[type=submit]");
+    await withBusyButton(btn, "Suche…", async () => {
+      grid.innerHTML = `<div class="empty-state">Suche auf MyInstants…</div>`;
+      try {
+        const items = await apiFetch(`api/sounds/myinstants?q=${encodeURIComponent(q)}`);
+        if (!items.length) {
+          grid.innerHTML = `<div class="empty-state">Keine Treffer für „${esc(q)}“ gefunden.</div>`;
+          return;
+        }
+        grid.innerHTML = items
+          .map(
+            (item) => `
+            <div class="instant-item">
+              <div class="instant-title">${esc(item.title)}</div>
+              <div class="btn-row">
+                <button class="btn btn-secondary btn-sm btn-preview-url" data-url="${esc(item.mp3_url)}">▶</button>
+                <button class="btn btn-primary btn-sm btn-import-url" data-url="${esc(item.mp3_url)}" data-title="${esc(item.title)}">+ Ins Studio</button>
+              </div>
             </div>
-          </div>
-        `
-        )
-        .join("");
-    } catch (err) {
-      grid.innerHTML = `<div class="empty-state">${esc(err.message)}</div>`;
-    }
+          `
+          )
+          .join("");
+      } catch (err) {
+        grid.innerHTML = `<div class="empty-state">${esc(err.message)}</div>`;
+      }
+    });
   });
 
-  // Delegated clicks across dynamic grids
+  // Live slider value display
   document.body.addEventListener("input", (e) => {
     if (e.target.classList.contains("chime-vol-range")) {
       e.target.closest(".card").querySelector(".chime-vol-val").textContent = `${e.target.value}%`;
@@ -952,27 +1108,33 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
+  // Delegated clicks across dynamic grids
   document.body.addEventListener("click", async (e) => {
     const t = e.target.closest("button");
     if (!t) return;
 
     try {
+      // Resume active schedule directly from Devices header
+      if (t.classList.contains("btn-resume-schedule")) {
+        await evaluateSchedulesNow(t);
+      }
       // Chime apply
-      if (t.classList.contains("btn-apply-chime")) {
+      else if (t.classList.contains("btn-apply-chime")) {
         const card = t.closest("[data-chime-card]");
         const chimeId = t.dataset.chimeId;
         const cameraId = t.dataset.cameraId || null;
         const ringtoneId = card.querySelector(".chime-tone-select").value;
         const volume = Number(card.querySelector(".chime-vol-range").value);
         const repeatTimes = Number(card.querySelector(".chime-repeat-input").value);
-        t.disabled = true;
-        await apiFetch(`api/protect/chimes/${chimeId}/tone`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ camera_id: cameraId, ringtone_id: ringtoneId, volume, repeat_times: repeatTimes }),
+        await withBusyButton(t, "Speichere…", async () => {
+          await apiFetch(`api/protect/chimes/${chimeId}/tone`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ camera_id: cameraId, ringtone_id: ringtoneId, volume, repeat_times: repeatTimes }),
+          });
+          toast("Chime-Klingelton direkt in UniFi Protect aktualisiert!", "success");
+          await loadOverview();
         });
-        toast("Chime-Klingelton direkt in UniFi Protect aktualisiert!", "success");
-        await loadOverview();
       }
       // Chime test
       else if (t.classList.contains("btn-test-chime")) {
@@ -980,12 +1142,14 @@ document.addEventListener("DOMContentLoaded", () => {
         const chimeId = t.dataset.chimeId;
         const ringtoneId = card.querySelector(".chime-tone-select").value || null;
         const volume = Number(card.querySelector(".chime-vol-range").value);
-        await apiFetch(`api/protect/chimes/${chimeId}/test`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ringtone_id: ringtoneId, volume, repeat_times: 1 }),
+        await withBusyButton(t, "🔔 Klingelt…", async () => {
+          await apiFetch(`api/protect/chimes/${chimeId}/test`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ ringtone_id: ringtoneId, volume, repeat_times: 1 }),
+          });
+          toast("Test-Klingeln ausgelöst!", "success");
         });
-        toast("Test-Klingeln ausgelöst!", "success");
       }
       // Doorbell (G6 Entry) apply
       else if (t.classList.contains("btn-apply-doorbell")) {
@@ -994,99 +1158,108 @@ document.addEventListener("DOMContentLoaded", () => {
         const ringtoneId = card.querySelector(".db-tone-select").value || null;
         const ringVolume = Number(card.querySelector(".db-vol-range").value);
         const repeatTimes = Number(card.querySelector(".db-repeat-input").value) || 1;
-        t.disabled = true;
-        await apiFetch(`api/protect/doorbells/${camId}/tone`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ringtone_id: ringtoneId, ring_volume: ringVolume, repeat_times: repeatTimes }),
+        await withBusyButton(t, "Speichere…", async () => {
+          await apiFetch(`api/protect/doorbells/${camId}/tone`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ ringtone_id: ringtoneId, ring_volume: ringVolume, repeat_times: repeatTimes }),
+          });
+          toast("Türklingel direkt in UniFi Protect aktualisiert!", "success");
+          await loadOverview();
         });
-        toast("Türklingel direkt in UniFi Protect aktualisiert!", "success");
-        await loadOverview();
       }
       // MyInstants preview / import
       else if (t.classList.contains("btn-preview-url")) {
-        const audio = $("#quick-audio-player");
-        audio.src = t.dataset.url;
-        audio.play().catch(() => toast("Browser konnte Vorschau nicht abspielen.", "warning"));
+        toggleQuickAudio(t, t.dataset.url);
       } else if (t.classList.contains("btn-import-url")) {
-        t.disabled = true;
-        t.textContent = "Importiere…";
-        const created = await apiFetch("api/sounds/download-url", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ url: t.dataset.url, title: t.dataset.title }),
+        await withBusyButton(t, "Importiere…", async () => {
+          const created = await apiFetch("api/sounds/download-url", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url: t.dataset.url, title: t.dataset.title }),
+          });
+          toast(`'${created.name}' importiert!`, "success");
+          await loadOverview();
+          openWaveformEditor(created.id);
         });
-        toast(`'${created.name}' importiert!`, "success");
-        await loadOverview();
-        openWaveformEditor(created.id);
       }
       // Local sound controls
       else if (t.classList.contains("btn-play-sound")) {
-        const audio = $("#quick-audio-player");
-        audio.src = `api/sounds/${t.dataset.soundId}/stream?t=${Date.now()}`;
-        audio.play().catch(() => toast("Wiedergabe fehlgeschlagen.", "warning"));
+        toggleQuickAudio(t, `api/sounds/${t.dataset.soundId}/stream?t=${Date.now()}`);
       } else if (t.classList.contains("btn-edit-sound")) {
         openWaveformEditor(t.dataset.soundId);
       } else if (t.classList.contains("btn-push-sound")) {
-        await pushSoundToProtect(t.dataset.soundId);
+        await pushSoundToProtect(t.dataset.soundId, t);
       } else if (t.classList.contains("btn-del-sound")) {
         if (!confirm("Diesen Sound wirklich aus der Bibliothek löschen?")) return;
-        await apiFetch(`api/sounds/${t.dataset.soundId}`, { method: "DELETE" });
-        toast("Sound gelöscht.", "info");
-        await loadOverview();
+        await withBusyButton(t, null, async () => {
+          await apiFetch(`api/sounds/${t.dataset.soundId}`, { method: "DELETE" });
+          toast("Sound gelöscht.", "info");
+          await loadOverview();
+        });
       }
       // Presets & Schedules
       else if (t.classList.contains("btn-apply-preset")) {
-        t.disabled = true;
-        const res = await apiFetch(`api/presets/${t.dataset.presetId}/apply`, { method: "POST" });
-        if (res.errors && res.errors.length) {
-          toast(`Preset teilweise angewendet: ${res.errors.join(" | ")}`, "warning", 6000);
-        } else {
-          toast(`Preset '${res.preset.name}' aktiviert!`, "success");
-        }
-        await loadOverview();
+        await withBusyButton(t, "Aktiviere…", async () => {
+          const res = await apiFetch(`api/presets/${t.dataset.presetId}/apply`, { method: "POST" });
+          if (res.errors && res.errors.length) {
+            toast(`Preset teilweise angewendet: ${res.errors.join(" | ")}`, "warning", 6000);
+          } else {
+            toast(`Preset '${res.preset.name}' aktiviert!`, "success");
+          }
+          await loadOverview();
+        });
       } else if (t.classList.contains("btn-edit-preset")) {
         const p = (state.overview.presets || []).find((x) => x.id === t.dataset.presetId);
         if (p) openPresetModal(p);
       } else if (t.classList.contains("btn-del-preset")) {
         if (!confirm("Preset wirklich löschen?")) return;
-        await apiFetch(`api/presets/${t.dataset.presetId}`, { method: "DELETE" });
-        toast("Preset gelöscht.", "info");
-        await loadOverview();
+        await withBusyButton(t, null, async () => {
+          await apiFetch(`api/presets/${t.dataset.presetId}`, { method: "DELETE" });
+          toast("Preset gelöscht.", "info");
+          await loadOverview();
+        });
       } else if (t.classList.contains("btn-edit-schedule")) {
         const s = (state.overview.schedules || []).find((x) => x.id === t.dataset.scheduleId);
         if (s) openScheduleModal(s);
       } else if (t.classList.contains("btn-del-schedule")) {
         if (!confirm("Zeitplan wirklich löschen?")) return;
-        await apiFetch(`api/schedules/${t.dataset.scheduleId}`, { method: "DELETE" });
-        toast("Zeitplan gelöscht.", "info");
-        await loadOverview();
+        await withBusyButton(t, null, async () => {
+          await apiFetch(`api/schedules/${t.dataset.scheduleId}`, { method: "DELETE" });
+          toast("Zeitplan gelöscht.", "info");
+          await loadOverview();
+        });
       } else if (t.dataset.quickSchedule) {
         openScheduleModal(null, t.dataset.quickSchedule);
       }
     } catch (err) {
       toast(err.message, "error", 6500);
-    } finally {
-      if (t) t.disabled = false;
     }
   });
 
-  // Editor events
+  // Editor Pointer Events (mouse + touch on iPhone & tablets)
   const canvas = $("#waveform-canvas");
   const secFromEvent = (ev) => {
     const rect = canvas.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
     return ratio * (state.editor.audioBuffer ? state.editor.audioBuffer.duration : 1);
   };
-  canvas.addEventListener("mousedown", (ev) => {
+  canvas.addEventListener("pointerdown", (ev) => {
     if (!state.editor.audioBuffer) return;
+    ev.preventDefault();
+    if (canvas.setPointerCapture) {
+      try {
+        canvas.setPointerCapture(ev.pointerId);
+      } catch {}
+    }
     state.editor.dragging = true;
     state.editor.dragStartSec = secFromEvent(ev);
     $("#ed-start").value = state.editor.dragStartSec.toFixed(2);
     drawWaveform();
   });
-  canvas.addEventListener("mousemove", (ev) => {
+  canvas.addEventListener("pointermove", (ev) => {
     if (!state.editor.dragging || !state.editor.audioBuffer) return;
+    ev.preventDefault();
     const cur = secFromEvent(ev);
     const a = Math.min(state.editor.dragStartSec, cur);
     const b = Math.max(state.editor.dragStartSec, cur);
@@ -1094,9 +1267,11 @@ document.addEventListener("DOMContentLoaded", () => {
     $("#ed-end").value = Math.max(a + 0.1, b).toFixed(2);
     drawWaveform();
   });
-  window.addEventListener("mouseup", () => {
+  const endDrag = () => {
     state.editor.dragging = false;
-  });
+  };
+  canvas.addEventListener("pointerup", endDrag);
+  canvas.addEventListener("pointercancel", endDrag);
 
   ["ed-start", "ed-end"].forEach((id) => $(`#${id}`).addEventListener("input", drawWaveform));
   $("#ed-volume").addEventListener("input", () => {
@@ -1106,50 +1281,39 @@ document.addEventListener("DOMContentLoaded", () => {
   $("#btn-ed-stop").addEventListener("click", stopEditorAudio);
   $("#btn-ed-save").addEventListener("click", async () => {
     if (!state.editor.sound) return;
-    const btn = $("#btn-ed-save");
-    btn.disabled = true;
-    try {
-      const updated = await apiFetch(`api/sounds/${state.editor.sound.id}/process`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: $("#ed-name").value.trim(),
-          start_sec: Number($("#ed-start").value) || 0,
-          end_sec: Number($("#ed-end").value) || null,
-          fade_in: Number($("#ed-fade-in").value) || 0,
-          fade_out: Number($("#ed-fade-out").value) || 0,
-          volume_db: Number($("#ed-volume").value) || 0,
-          normalize: $("#ed-normalize").checked,
-        }),
-      });
-      state.editor.sound = updated;
-      updateEditorMetaBar(updated);
-      toast("MP3 neu gerendert & gespeichert!", "success");
-      await loadOverview();
-    } catch (err) {
-      toast(err.message, "error");
-    } finally {
-      btn.disabled = false;
-    }
+    await withBusyButton($("#btn-ed-save"), "Rendere…", async () => {
+      try {
+        const updated = await apiFetch(`api/sounds/${state.editor.sound.id}/process`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: $("#ed-name").value.trim(),
+            start_sec: Number($("#ed-start").value) || 0,
+            end_sec: Number($("#ed-end").value) || null,
+            fade_in: Number($("#ed-fade-in").value) || 0,
+            fade_out: Number($("#ed-fade-out").value) || 0,
+            volume_db: Number($("#ed-volume").value) || 0,
+            normalize: $("#ed-normalize").checked,
+          }),
+        });
+        state.editor.sound = updated;
+        updateEditorMetaBar(updated);
+        toast("MP3 neu gerendert & gespeichert!", "success");
+        await loadOverview();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
   });
   $("#btn-ed-push").addEventListener("click", async () => {
     if (!state.editor.sound) return;
-    await pushSoundToProtect(state.editor.sound.id);
+    await pushSoundToProtect(state.editor.sound.id, $("#btn-ed-push"));
   });
 
   // Preset & Schedule modal buttons/forms
   $("#btn-new-preset").addEventListener("click", () => openPresetModal(null));
   $("#btn-new-schedule").addEventListener("click", () => openScheduleModal(null));
-  $("#btn-eval-schedules").addEventListener("click", async () => {
-    try {
-      const res = await apiFetch("api/schedules/evaluate?force=true", { method: "POST" });
-      if (res.skipped) toast(`Übersprungen (${res.reason})`, "info");
-      else toast("Zeitpläne geprüft & passendes Preset angewendet!", "success");
-      await loadOverview();
-    } catch (err) {
-      toast(err.message, "error");
-    }
-  });
+  $("#btn-eval-schedules").addEventListener("click", () => evaluateSchedulesNow($("#btn-eval-schedules")));
 
   $("#form-preset").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -1183,54 +1347,60 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     });
 
-    try {
-      await apiFetch("api/presets", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          id: $("#pr-id").value || null,
-          name: $("#pr-name").value.trim(),
-          icon: $("#pr-icon").value.trim() || "🎵",
-          description: $("#pr-desc").value.trim(),
-          is_default: $("#pr-default").checked,
-          chimes,
-          doorbells,
-        }),
-      });
-      closeModal("modal-preset");
-      toast("Preset gespeichert!", "success");
-      await loadOverview();
-    } catch (err) {
-      toast(err.message, "error");
-    }
+    const btn = e.target.querySelector("button[type=submit]");
+    await withBusyButton(btn, "Speichere…", async () => {
+      try {
+        await apiFetch("api/presets", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            id: $("#pr-id").value || null,
+            name: $("#pr-name").value.trim(),
+            icon: $("#pr-icon").value.trim() || "🎵",
+            description: $("#pr-desc").value.trim(),
+            is_default: $("#pr-default").checked,
+            chimes,
+            doorbells,
+          }),
+        });
+        closeModal("modal-preset");
+        toast("Preset gespeichert!", "success");
+        await loadOverview();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
   });
 
   $("#form-schedule").addEventListener("submit", async (e) => {
     e.preventDefault();
-    try {
-      await apiFetch("api/schedules", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          id: $("#sc-id").value || null,
-          name: $("#sc-name").value.trim(),
-          preset_id: $("#sc-preset").value,
-          recurring: $("#sc-recurring").checked,
-          start_date: $("#sc-start-date").value.trim(),
-          end_date: $("#sc-end-date").value.trim(),
-          start_time: $("#sc-start-time").value.trim(),
-          end_time: $("#sc-end-time").value.trim(),
-          priority: Number($("#sc-priority").value) || 10,
-          enabled: $("#sc-enabled").checked,
-        }),
-      });
-      closeModal("modal-schedule");
-      toast("Zeitplan gespeichert!", "success");
-      await loadOverview();
-    } catch (err) {
-      toast(err.message, "error");
-    }
+    const btn = e.target.querySelector("button[type=submit]");
+    await withBusyButton(btn, "Speichere…", async () => {
+      try {
+        await apiFetch("api/schedules", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            id: $("#sc-id").value || null,
+            name: $("#sc-name").value.trim(),
+            preset_id: $("#sc-preset").value,
+            recurring: $("#sc-recurring").checked,
+            start_date: $("#sc-start-date").value.trim(),
+            end_date: $("#sc-end-date").value.trim(),
+            start_time: $("#sc-start-time").value.trim(),
+            end_time: $("#sc-end-time").value.trim(),
+            priority: Number($("#sc-priority").value) || 10,
+            enabled: $("#sc-enabled").checked,
+          }),
+        });
+        closeModal("modal-schedule");
+        toast("Zeitplan gespeichert!", "success");
+        await loadOverview();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
   });
 
-  loadOverview();
+  loadOverview(true);
 });

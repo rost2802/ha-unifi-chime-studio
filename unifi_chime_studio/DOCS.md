@@ -56,7 +56,7 @@ Melde dich im Browser immer **direkt über die lokale IP-Adresse** deiner UniFi-
 Im Tab **🏠 Geräte & Töne** werden alle Chimes, Türklingeln und Protect-Töne automatisch aufgelistet:
 
 - **Smart Chimes:** Klingelton, Lautstärke (`0–100 %`), Wiederholungen (`1–10`) direkt umschalten oder mit **🔔 Testen** sofort anhören.
-- **Türklingeln (z. B. G6 Entry):** Klingelton außen (`speakerSettings.ringtoneId`), Lautstärke (`ringVolume`) und Wiederholungen (`repeatTimes`) direkt in UniFi Protect ändern.
+- **Türklingeln (z. B. G6 Entry):** Klingelton außen (`speakerSettings.ringtoneId` – in UniFi Protect je nach Oberfläche **EN:** `Doorbell Tone` / **DE Browser:** `Türklingelton` / **DE iOS-App:** `Besucherton`), Lautstärke (`ringVolume`) und Wiederholungen (`repeatTimes`) direkt in UniFi Protect ändern.
 - **Dual-ID-Unterstützung (Protect 6.x / 7.x):** UniFi Protect legt pro Ton unter `/api/files/ringtones` eine `.mp3` (Chime) und eine `.ogg` (Türklingel) ab. Chime Studio ordnet beide automatisch dem richtigen Gerät zu.
 
 ---
@@ -74,7 +74,7 @@ Im Tab **🎚️ Sound-Studio & Download**:
    - **💾 Rendern & Speichern** erzeugt automatisch eine Protect-konforme **Mono-MP3 (< 1 MB)**.
 3. **Nach Protect übertragen:**
    - **☁️ Zu Protect** lädt die MP3 direkt hoch.
-   - **⬇ MP3** lädt die fertige Datei als Fallback herunter – einfach 1× in UniFi Protect unter **EN:** `Settings → System → Audio Files` / **DE:** `Einstellungen → System → Audiodateien` (bzw. unter **EN:** `Devices → [Gerät] → Settings → Doorbell Tone / Chime` / **DE:** `Geräte → [Gerät] → Einstellungen → Klingelton`) hochladen und in Chime Studio auf **↻ Mit Protect synchronisieren** klicken.
+   - **⬇ MP3** lädt die fertige Datei als Fallback herunter – einfach 1× in UniFi Protect unter **EN:** `Settings → System → Audio Files` / **DE:** `Einstellungen → System → Audiodateien` (bzw. am Gerät unter **EN:** `Doorbell Tone` / **DE Browser:** `Türklingelton` / **DE iOS-App:** `Besucherton`) hochladen und in Chime Studio auf **↻ Mit Protect synchronisieren** klicken.
 
 ---
 

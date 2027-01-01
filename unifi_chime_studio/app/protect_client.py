@@ -5,18 +5,21 @@
   * PATCH /proxy/protect/integration/v1/chimes/{id}
   * GET /proxy/protect/integration/v1/cameras
 - Internal Protect API (local admin login cookie + X-CSRF-Token):
-  * GET /proxy/protect/api/bootstrap (discovers all ringtones, chimes, and doorbell/G6 Entry tone fields)
+  * GET /proxy/protect/api/bootstrap (discovers ringtones, chimes, and doorbell/G6 Entry tone fields)
+  * GET /proxy/protect/api/files/ringtones (exact dual-ID mapping for Chime .mp3 & Doorbell .ogg)
   * PATCH /proxy/protect/api/cameras/{id} (switches doorbell tone & volume directly in UniFi Protect)
   * PATCH /proxy/protect/api/chimes/{id} (fallback if no API key configured)
   * POST /proxy/protect/api/chimes/{id}/play-speaker (test ring)
   * Multi-strategy MP3 ringtone upload directly into UniFi Protect
-  * Sanitized live API diagnostics inspector (redacts secrets, MACs, IPs, RTSP keys)
+  * Sanitized live API diagnostics inspector (redacts secrets, MACs, IPs, hosts, RTSP keys)
 """
 
 from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
+import re
 from pathlib import Path
 from typing import Any
 
@@ -44,8 +47,9 @@ UPLOAD_ENDPOINT_CANDIDATES: list[tuple[str, str]] = [
     ("/proxy/protect/api/files/audio", "file"),
 ]
 
-SENSITIVE_KEYS = {
+SENSITIVE_EXACT_KEYS = {
     "password",
+    "passwd",
     "token",
     "api_key",
     "apikey",
@@ -53,9 +57,12 @@ SENSITIVE_KEYS = {
     "cookie",
     "rtspsstreams",
     "mac",
+    "bssid",
     "host",
     "hosts",
     "ip",
+    "ips",
+    "uri",
     "email",
     "cloudid",
     "username",
@@ -63,16 +70,51 @@ SENSITIVE_KEYS = {
     "lastseen",
     "wifissid",
     "privatekey",
+    "serial",
 }
 
+SENSITIVE_SUBSTRINGS = (
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "privatekey",
+    "apikey",
+    "api_key",
+    "bssid",
+    "serial",
+    "wifissid",
+    "credential",
+)
 
-def get_nested(data: dict[str, Any], dot_path: str) -> Any:
+_IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+_IP_KEY_RE = re.compile(r"(?:^|_)(?:lan|wan|public|local|host|wired|wireless|client)?ips?$")
+
+
+def _is_sensitive_key(key: str) -> bool:
+    kl = str(key).lower()
+    if kl in SENSITIVE_EXACT_KEYS:
+        return True
+    if any(sub in kl for sub in SENSITIVE_SUBSTRINGS):
+        return True
+    if kl.endswith(("mac", "host", "uri")):
+        return True
+    return bool(_IP_KEY_RE.search(kl))
+
+
+def has_nested(data: dict[str, Any], dot_path: str) -> tuple[bool, Any]:
+    """Return (exists, value) for a dot-separated path, preserving explicit None values."""
     cur: Any = data
     for part in dot_path.split("."):
         if not isinstance(cur, dict) or part not in cur:
-            return None
+            return False, None
         cur = cur[part]
-    return cur
+    return True, cur
+
+
+def get_nested(data: dict[str, Any], dot_path: str) -> Any:
+    exists, val = has_nested(data, dot_path)
+    return val if exists else None
 
 
 def build_nested_patch(dot_path: str, value: Any) -> dict[str, Any]:
@@ -94,7 +136,9 @@ def sanitize_for_diagnostics(obj: Any, depth: int = 0) -> Any:
         result: dict[str, Any] = {}
         for k, v in obj.items():
             kl = str(k).lower()
-            if kl in SENSITIVE_KEYS or "secret" in kl or "token" in kl or "password" in kl:
+            if _is_sensitive_key(kl):
+                result[k] = "**REDACTED**"
+            elif isinstance(v, str) and "version" not in kl and _IPV4_RE.match(v.strip()):
                 result[k] = "**REDACTED**"
             else:
                 result[k] = sanitize_for_diagnostics(v, depth + 1)
@@ -102,6 +146,42 @@ def sanitize_for_diagnostics(obj: Any, depth: int = 0) -> Any:
     if isinstance(obj, list):
         return [sanitize_for_diagnostics(item, depth + 1) for item in obj[:25]]
     return obj
+
+
+def _safe_json(resp: httpx.Response, context: str) -> Any:
+    """Parse JSON safely and surface clear diagnostics if Protect returned HTML/text."""
+    try:
+        return resp.json()
+    except Exception as exc:
+        preview = (resp.text or "")[:180].strip()
+        raise RuntimeError(
+            f"Unerwartete Antwort von UniFi Protect ({context}, HTTP {resp.status_code}): {preview or 'kein JSON'}"
+        ) from exc
+
+
+def _extract_uploaded_ringtone_id(data: Any) -> str | None:
+    """Extract ringtone ID from either dict or list responses returned by Protect upload endpoints."""
+    if isinstance(data, dict):
+        rid = data.get("id") or data.get("ringtoneId") or data.get("name")
+        return str(rid) if rid else None
+    if isinstance(data, list):
+        first_id: str | None = None
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            rid = item.get("id") or item.get("ringtoneId")
+            if not rid:
+                continue
+            rid_str = str(rid)
+            if first_id is None:
+                first_id = rid_str
+            meta = item.get("metadata") or {}
+            supported = [str(s).lower() for s in (meta.get("supportedBy") or [])]
+            fname = str(item.get("name") or rid_str).lower()
+            if "chime" in supported or fname.endswith(".mp3"):
+                return rid_str
+        return first_id
+    return None
 
 
 class UniFiProtectClient:
@@ -114,6 +194,13 @@ class UniFiProtectClient:
         self._csrf_token: str = ""
         self._logged_in_host: str = ""
         self._logged_in_user: str = ""
+        self._logged_in_pw_hash: str = ""
+        self._logged_in_verify_ssl: bool | None = None
+
+        self._integration_client: httpx.AsyncClient | None = None
+        self._integration_client_key: tuple[str, bool] | None = None
+        self._local_client: httpx.AsyncClient | None = None
+        self._local_client_key: tuple[str, bool] | None = None
 
     def _cfg(self) -> dict[str, Any]:
         return self.store.get_settings()
@@ -127,18 +214,59 @@ class UniFiProtectClient:
     def _verify_ssl(self) -> bool:
         return bool(self._cfg().get("verify_ssl", False))
 
-    def _make_client(self, use_session: bool = False, timeout: float = 20.0) -> httpx.AsyncClient:
-        headers: dict[str, str] = {"Accept": "application/json"}
-        if use_session and self._csrf_token:
-            headers["X-CSRF-Token"] = self._csrf_token
-        return httpx.AsyncClient(
-            base_url=self._host(),
-            verify=self._verify_ssl(),
-            timeout=timeout,
-            headers=headers,
-            cookies=self._cookies if use_session else None,
-            follow_redirects=True,
-        )
+    @staticmethod
+    def _hash_secret(secret: str) -> str:
+        return hashlib.sha256(secret.encode("utf-8")).hexdigest()
+
+    async def _get_integration_client(self) -> httpx.AsyncClient:
+        key = (self._host(), self._verify_ssl())
+        if self._integration_client is None or self._integration_client_key != key:
+            if self._integration_client is not None:
+                await self._integration_client.aclose()
+            self._integration_client = httpx.AsyncClient(
+                base_url=key[0],
+                verify=key[1],
+                timeout=25.0,
+                follow_redirects=True,
+            )
+            self._integration_client_key = key
+        return self._integration_client
+
+    async def _get_local_client(self) -> httpx.AsyncClient:
+        key = (self._host(), self._verify_ssl())
+        if self._local_client is None or self._local_client_key != key:
+            if self._local_client is not None:
+                await self._local_client.aclose()
+            self._local_client = httpx.AsyncClient(
+                base_url=key[0],
+                verify=key[1],
+                timeout=25.0,
+                follow_redirects=True,
+            )
+            self._local_client_key = key
+        return self._local_client
+
+    async def reset_session(self) -> None:
+        """Invalidate cached session cookies/CSRF token and close pooled HTTP clients."""
+        async with self._auth_lock:
+            self._cookies = httpx.Cookies()
+            self._csrf_token = ""
+            self._logged_in_host = ""
+            self._logged_in_user = ""
+            self._logged_in_pw_hash = ""
+            self._logged_in_verify_ssl = None
+            await self.close()
+
+    async def close(self) -> None:
+        """Close pooled httpx.AsyncClient instances cleanly."""
+        if self._integration_client is not None:
+            await self._integration_client.aclose()
+            self._integration_client = None
+            self._integration_client_key = None
+        if self._local_client is not None:
+            await self._local_client.aclose()
+            self._local_client = None
+            self._local_client_key = None
 
     # --- Official Integration API (X-API-Key) ---
 
@@ -149,6 +277,7 @@ class UniFiProtectClient:
         json_body: dict[str, Any] | None = None,
         files: dict[str, Any] | None = None,
         data: dict[str, Any] | None = None,
+        timeout: float = 25.0,
     ) -> httpx.Response:
         api_key = (self._cfg().get("api_key") or "").strip()
         if not api_key:
@@ -157,20 +286,23 @@ class UniFiProtectClient:
             "X-API-Key": api_key,
             "Accept": "application/json",
         }
-        async with httpx.AsyncClient(
-            base_url=self._host(),
-            verify=self._verify_ssl(),
-            timeout=25.0,
+        client = await self._get_integration_client()
+        return await client.request(
+            method,
+            path,
+            json=json_body,
+            files=files,
+            data=data,
             headers=headers,
-            follow_redirects=True,
-        ) as client:
-            return await client.request(method, path, json=json_body, files=files, data=data)
+            timeout=timeout,
+        )
 
     # --- Internal Protect API (Local UniFi OS Session) ---
 
     async def ensure_local_session(self, force: bool = False) -> None:
         cfg = self._cfg()
         host = self._host()
+        verify_ssl = self._verify_ssl()
         username = (cfg.get("username") or "").strip()
         password = cfg.get("password") or ""
         if not username or not password:
@@ -179,40 +311,44 @@ class UniFiProtectClient:
                 "(benötigt für Ringtone-Liste, G6 Entry Tonwechsel & Auto-Upload)."
             )
 
+        pw_hash = self._hash_secret(password)
         async with self._auth_lock:
             if (
                 not force
                 and self._cookies
                 and self._logged_in_host == host
                 and self._logged_in_user == username
+                and self._logged_in_pw_hash == pw_hash
+                and self._logged_in_verify_ssl == verify_ssl
             ):
                 return
 
-            async with httpx.AsyncClient(
-                base_url=host,
-                verify=self._verify_ssl(),
+            # Clear old cookies before re-authenticating
+            if self._local_client is not None:
+                self._local_client.cookies.clear()
+            client = await self._get_local_client()
+            resp = await client.post(
+                "/api/auth/login",
+                json={"username": username, "password": password, "rememberMe": True},
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
                 timeout=20.0,
-                follow_redirects=True,
-            ) as client:
-                resp = await client.post(
-                    "/api/auth/login",
-                    json={"username": username, "password": password, "rememberMe": True},
-                    headers={"Content-Type": "application/json", "Accept": "application/json"},
+            )
+            if resp.status_code >= 400:
+                raise RuntimeError(
+                    f"UniFi OS Login fehlgeschlagen (HTTP {resp.status_code}): "
+                    f"Bitte lokalen Benutzer, Passwort und Protect-Admin-Rechte prüfen."
                 )
-                if resp.status_code >= 400:
-                    raise RuntimeError(
-                        f"UniFi OS Login fehlgeschlagen (HTTP {resp.status_code}): "
-                        f"Bitte lokalen Benutzer, Passwort und Protect-Admin-Rechte prüfen."
-                    )
-                self._cookies = resp.cookies
-                self._csrf_token = (
-                    resp.headers.get("X-CSRF-Token")
-                    or resp.headers.get("x-csrf-token")
-                    or resp.headers.get("X-Updated-CSRF-Token")
-                    or ""
-                )
-                self._logged_in_host = host
-                self._logged_in_user = username
+            self._cookies = httpx.Cookies(resp.cookies)
+            self._csrf_token = (
+                resp.headers.get("X-CSRF-Token")
+                or resp.headers.get("x-csrf-token")
+                or resp.headers.get("X-Updated-CSRF-Token")
+                or ""
+            )
+            self._logged_in_host = host
+            self._logged_in_user = username
+            self._logged_in_pw_hash = pw_hash
+            self._logged_in_verify_ssl = verify_ssl
 
     async def local_request(
         self,
@@ -225,31 +361,48 @@ class UniFiProtectClient:
     ) -> httpx.Response:
         await self.ensure_local_session(force=False)
         for attempt in range(2):
-            async with self._make_client(use_session=True, timeout=timeout) as client:
-                resp = await client.request(method, path, json=json_body, files=files, data=data)
-                if resp.headers.get("X-Updated-CSRF-Token"):
-                    self._csrf_token = resp.headers["X-Updated-CSRF-Token"]
-                if resp.status_code in (401, 403) and attempt == 0:
-                    await self.ensure_local_session(force=True)
-                    continue
-                return resp
+            client = await self._get_local_client()
+            headers: dict[str, str] = {"Accept": "application/json"}
+            if self._csrf_token:
+                headers["X-CSRF-Token"] = self._csrf_token
+            resp = await client.request(
+                method,
+                path,
+                json=json_body,
+                files=files,
+                data=data,
+                headers=headers,
+                cookies=self._cookies,
+                timeout=timeout,
+            )
+            if resp.headers.get("X-Updated-CSRF-Token"):
+                self._csrf_token = resp.headers["X-Updated-CSRF-Token"]
+            if resp.status_code in (401, 403) and attempt == 0:
+                await self.ensure_local_session(force=True)
+                continue
+            return resp
         raise RuntimeError("Lokale Protect-Anfrage nach Re-Login fehlgeschlagen.")
 
     # --- Discovery & Data Normalization ---
 
     def _detect_doorbell_tone_info(self, raw_cam: dict[str, Any]) -> dict[str, Any]:
-        """Inspect raw camera JSON (e.g., G6 Entry) to locate native doorbell ringtone fields."""
+        """Inspect raw camera JSON (e.g., G6 Entry, G4 Doorbell Pro) to locate native ringtone fields."""
         custom_path = (self._cfg().get("custom_doorbell_tone_path") or "").strip()
         paths_to_check = ([custom_path] if custom_path else []) + DOORBELL_TONE_FIELD_CANDIDATES
 
+        nullable_match: str | None = None
         for path in paths_to_check:
-            val = get_nested(raw_cam, path)
+            exists, val = has_nested(raw_cam, path)
+            if not exists:
+                continue
             if val is not None:
                 return {
                     "supported": True,
                     "field_path": path,
                     "current_ringtone_id": val if isinstance(val, str) else str(val),
                 }
+            if nullable_match is None:
+                nullable_match = path
 
         # Deep heuristic search for any key containing 'ringtone' inside camera object
         found = self._find_key_recursive(raw_cam, "ringtone")
@@ -258,10 +411,10 @@ class UniFiProtectClient:
             return {
                 "supported": True,
                 "field_path": path,
-                "current_ringtone_id": val if isinstance(val, str) else None,
+                "current_ringtone_id": val if isinstance(val, str) else (str(val) if val is not None else None),
             }
 
-        # Check ringSettings list/dict on camera itself (some G6 firmware versions)
+        # Check ringSettings list on camera itself (some firmware versions)
         ring_settings = raw_cam.get("ringSettings")
         if isinstance(ring_settings, list) and ring_settings:
             first = ring_settings[0] if isinstance(ring_settings[0], dict) else {}
@@ -271,6 +424,14 @@ class UniFiProtectClient:
                     "field_path": "ringSettings[0].ringtoneId",
                     "current_ringtone_id": first.get("ringtoneId"),
                 }
+
+        # Key exists with explicit null value (e.g., G4 Doorbell Pro before custom tone is set)
+        if nullable_match:
+            return {
+                "supported": True,
+                "field_path": nullable_match,
+                "current_ringtone_id": None,
+            }
 
         return {
             "supported": False,
@@ -287,15 +448,149 @@ class UniFiProtectClient:
     ) -> tuple[str, Any] | None:
         if depth > 4 or not isinstance(obj, dict):
             return None
+        nullable: tuple[str, Any] | None = None
         for k, v in obj.items():
             full = f"{prefix}.{k}" if prefix else k
             if needle in k.lower() and not isinstance(v, (dict, list)):
-                return full, v
+                if v is not None:
+                    return full, v
+                if nullable is None:
+                    nullable = (full, None)
             if isinstance(v, dict):
                 sub = self._find_key_recursive(v, needle, full, depth + 1)
                 if sub:
-                    return sub
-        return None
+                    if sub[1] is not None:
+                        return sub
+                    if nullable is None:
+                        nullable = sub
+        return nullable
+
+    @staticmethod
+    def _merge_referenced_chime_ringtones(
+        result_map: dict[str, dict[str, Any]],
+        chimes: list[dict[str, Any]],
+    ) -> None:
+        """Ensure any ringtoneId referenced by active chimes appears even if missing from catalog."""
+        known_ids = {rid for r in result_map.values() for rid in (r.get("all_ids") or [r.get("id")])}
+        for chime in chimes:
+            for rs in chime.get("ringSettings") or []:
+                rid = rs.get("ringtoneId")
+                if rid and rid not in known_ids:
+                    result_map[rid] = {
+                        "id": rid,
+                        "name": f"Protect Ton ({rid[:8]}…)" if rid != "default" else "Standard (default)",
+                        "chime_ringtone_id": rid,
+                        "doorbell_ringtone_id": rid,
+                        "bootstrap_ringtone_id": None,
+                        "all_ids": [rid],
+                        "supported_by": ["chime"],
+                        "is_default": rid == "default",
+                        "is_custom": rid != "default",
+                        "size": None,
+                        "duration_ms": None,
+                        "nvr_type": "referenced",
+                    }
+                    known_ids.add(rid)
+
+    @staticmethod
+    def _group_file_ringtones(
+        file_ringtones: list[dict[str, Any]],
+        boot_by_name: dict[str, dict[str, Any]],
+    ) -> dict[str, dict[str, Any]]:
+        grouped: dict[str, dict[str, Any]] = {}
+        for item in file_ringtones:
+            if not isinstance(item, dict):
+                continue
+            fid = str(item.get("id") or "")
+            if not fid:
+                continue
+            orig_name = str(item.get("originalName") or Path(str(item.get("name") or fid)).stem).strip()
+            key = orig_name.lower()
+            meta = item.get("metadata") or {}
+            supported = [str(s).lower() for s in (meta.get("supportedBy") or [])]
+            fname = str(item.get("name") or "").lower()
+
+            rec = grouped.setdefault(
+                key,
+                {
+                    "id": "",
+                    "name": orig_name,
+                    "chime_ringtone_id": None,
+                    "doorbell_ringtone_id": None,
+                    "bootstrap_ringtone_id": None,
+                    "all_ids": [],
+                    "supported_by": [],
+                    "is_default": False,
+                    "is_custom": True,
+                    "size": None,
+                    "duration_ms": None,
+                    "nvr_type": "files_ringtone",
+                },
+            )
+
+            if fid not in rec["all_ids"]:
+                rec["all_ids"].append(fid)
+            for s in supported:
+                if s not in rec["supported_by"]:
+                    rec["supported_by"].append(s)
+
+            if meta.get("isDefault"):
+                rec["is_default"] = True
+                rec["is_custom"] = False
+
+            is_chime = "chime" in supported or (not supported and fname.endswith(".mp3"))
+            is_doorbell = "doorbell" in supported or (not supported and fname.endswith(".ogg"))
+
+            if is_chime:
+                rec["chime_ringtone_id"] = fid
+                if item.get("size"):
+                    rec["size"] = item.get("size")
+            if is_doorbell:
+                rec["doorbell_ringtone_id"] = fid
+                if rec["size"] is None and item.get("size"):
+                    rec["size"] = item.get("size")
+
+        result_map: dict[str, dict[str, Any]] = {}
+        for key, rec in grouped.items():
+            boot_match = boot_by_name.get(key)
+            if boot_match and boot_match.get("id"):
+                bid = str(boot_match["id"])
+                rec["bootstrap_ringtone_id"] = bid
+                if bid not in rec["all_ids"]:
+                    rec["all_ids"].append(bid)
+                if boot_match.get("isDefault"):
+                    rec["is_default"] = True
+                    rec["is_custom"] = False
+
+            rec["id"] = rec["chime_ringtone_id"] or rec["doorbell_ringtone_id"] or rec["bootstrap_ringtone_id"] or ""
+            if rec["id"]:
+                result_map[rec["id"]] = rec
+        return result_map
+
+    @staticmethod
+    def _extract_bootstrap_ringtones(raw_boot_list: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        ringtones: dict[str, dict[str, Any]] = {}
+        for item in raw_boot_list:
+            if not isinstance(item, dict):
+                continue
+            rid = str(item.get("id") or item.get("ringtoneId") or "")
+            if not rid:
+                continue
+            ringtones[rid] = {
+                "id": rid,
+                "name": item.get("name") or item.get("originalName") or rid,
+                "chime_ringtone_id": rid,
+                "doorbell_ringtone_id": rid,
+                "bootstrap_ringtone_id": rid,
+                "all_ids": [rid],
+                "supported_by": ["chime", "doorbell"],
+                "is_default": bool(item.get("isDefault", False)),
+                "is_custom": not bool(item.get("isDefault", False)),
+                "size": item.get("size"),
+                "duration_ms": item.get("duration") or item.get("durationMs"),
+                "nvr_type": item.get("type") or item.get("modelKey") or "ringtone",
+            }
+        return ringtones
 
     def _extract_ringtones(
         self,
@@ -321,162 +616,27 @@ class UniFiProtectClient:
                 raw_boot_list = candidate
                 break
 
-        boot_by_name: dict[str, dict[str, Any]] = {}
-        for item in raw_boot_list:
-            if isinstance(item, dict) and item.get("name"):
-                boot_by_name[str(item["name"]).strip().lower()] = item
+        boot_by_name = {
+            str(item["name"]).strip().lower(): item
+            for item in raw_boot_list
+            if isinstance(item, dict) and item.get("name")
+        }
 
-        # Primary source: `/proxy/protect/api/files/ringtones` (has exact chime + doorbell IDs)
         if file_ringtones:
-            grouped: dict[str, dict[str, Any]] = {}
-            for item in file_ringtones:
-                if not isinstance(item, dict):
-                    continue
-                fid = str(item.get("id") or "")
-                if not fid:
-                    continue
-                orig_name = str(item.get("originalName") or Path(str(item.get("name") or fid)).stem).strip()
-                key = orig_name.lower()
-                meta = item.get("metadata") or {}
-                supported = [str(s).lower() for s in (meta.get("supportedBy") or [])]
-                fname = str(item.get("name") or "").lower()
+            result_map = self._group_file_ringtones(file_ringtones, boot_by_name)
+        else:
+            result_map = self._extract_bootstrap_ringtones(raw_boot_list)
 
-                rec = grouped.setdefault(
-                    key,
-                    {
-                        "id": "",
-                        "name": orig_name,
-                        "chime_ringtone_id": None,
-                        "doorbell_ringtone_id": None,
-                        "bootstrap_ringtone_id": None,
-                        "all_ids": [],
-                        "supported_by": [],
-                        "is_default": False,
-                        "is_custom": True,
-                        "size": None,
-                        "duration_ms": None,
-                        "nvr_type": "files_ringtone",
-                    },
-                )
-
-                if fid not in rec["all_ids"]:
-                    rec["all_ids"].append(fid)
-                for s in supported:
-                    if s not in rec["supported_by"]:
-                        rec["supported_by"].append(s)
-
-                if meta.get("isDefault"):
-                    rec["is_default"] = True
-                    rec["is_custom"] = False
-
-                is_chime = "chime" in supported or (not supported and fname.endswith(".mp3"))
-                is_doorbell = "doorbell" in supported or (not supported and fname.endswith(".ogg"))
-
-                if is_chime:
-                    rec["chime_ringtone_id"] = fid
-                    if item.get("size"):
-                        rec["size"] = item.get("size")
-                if is_doorbell:
-                    rec["doorbell_ringtone_id"] = fid
-                    if rec["size"] is None and item.get("size"):
-                        rec["size"] = item.get("size")
-
-            # Attach matching bootstrap wrapper IDs and finalize canonical IDs
-            result_map: dict[str, dict[str, Any]] = {}
-            for key, rec in grouped.items():
-                boot_match = boot_by_name.get(key)
-                if boot_match and boot_match.get("id"):
-                    bid = str(boot_match["id"])
-                    rec["bootstrap_ringtone_id"] = bid
-                    if bid not in rec["all_ids"]:
-                        rec["all_ids"].append(bid)
-                    if boot_match.get("isDefault"):
-                        rec["is_default"] = True
-                        rec["is_custom"] = False
-
-                rec["id"] = rec["chime_ringtone_id"] or rec["doorbell_ringtone_id"] or rec["bootstrap_ringtone_id"] or ""
-                if rec["id"]:
-                    result_map[rec["id"]] = rec
-
-            # Ensure any ringtoneId referenced by active chimes is present
-            known_ids = {rid for r in result_map.values() for rid in r["all_ids"]}
-            for chime in chimes:
-                for rs in chime.get("ringSettings") or []:
-                    rid = rs.get("ringtoneId")
-                    if rid and rid not in known_ids:
-                        result_map[rid] = {
-                            "id": rid,
-                            "name": f"Protect Ton ({rid[:8]}…)" if rid != "default" else "Standard (default)",
-                            "chime_ringtone_id": rid,
-                            "doorbell_ringtone_id": rid,
-                            "bootstrap_ringtone_id": None,
-                            "all_ids": [rid],
-                            "supported_by": ["chime"],
-                            "is_default": rid == "default",
-                            "is_custom": rid != "default",
-                            "size": None,
-                            "duration_ms": None,
-                            "nvr_type": "referenced",
-                        }
-                        known_ids.add(rid)
-
-            return sorted(
-                result_map.values(),
-                key=lambda r: (0 if r.get("is_default") else 1, str(r.get("name", "")).lower()),
-            )
-
-        # Fallback when `/api/files/ringtones` is unavailable (older Protect or Integration-API-only mode)
-        ringtones: dict[str, dict[str, Any]] = {}
-        for item in raw_boot_list:
-            if not isinstance(item, dict):
-                continue
-            rid = str(item.get("id") or item.get("ringtoneId") or "")
-            if not rid:
-                continue
-            ringtones[rid] = {
-                "id": rid,
-                "name": item.get("name") or item.get("originalName") or rid,
-                "chime_ringtone_id": rid,
-                "doorbell_ringtone_id": rid,
-                "bootstrap_ringtone_id": rid,
-                "all_ids": [rid],
-                "supported_by": ["chime", "doorbell"],
-                "is_default": bool(item.get("isDefault", False)),
-                "is_custom": not bool(item.get("isDefault", False)),
-                "size": item.get("size"),
-                "duration_ms": item.get("duration") or item.get("durationMs"),
-                "nvr_type": item.get("type") or item.get("modelKey") or "ringtone",
-            }
-
-        for chime in chimes:
-            for rs in chime.get("ringSettings") or []:
-                rid = rs.get("ringtoneId")
-                if rid and rid not in ringtones:
-                    ringtones[rid] = {
-                        "id": rid,
-                        "name": f"Protect Ton ({rid[:8]}…)" if rid != "default" else "Standard (default)",
-                        "chime_ringtone_id": rid,
-                        "doorbell_ringtone_id": rid,
-                        "bootstrap_ringtone_id": None,
-                        "all_ids": [rid],
-                        "supported_by": ["chime"],
-                        "is_default": rid == "default",
-                        "is_custom": rid != "default",
-                        "size": None,
-                        "duration_ms": None,
-                        "nvr_type": "referenced",
-                    }
-
+        self._merge_referenced_chime_ringtones(result_map, chimes)
         return sorted(
-            ringtones.values(),
+            result_map.values(),
             key=lambda r: (0 if r.get("is_default") else 1, str(r.get("name", "")).lower()),
         )
 
-    def resolve_ringtone_id(self, ringtone_ref: str, target: str = "chime") -> str:
-        """Resolve any tone identifier (chime ID, doorbell ID, bootstrap ID, or name) to the target device's exact ID."""
+    def _find_cached_ringtone(self, ringtone_ref: str) -> dict[str, Any] | None:
         if not ringtone_ref:
-            return ringtone_ref
-        cached = self.store.get_state().get("ringtone_cache") or []
+            return None
+        cached = self.store.get_ringtones()
         ref_lower = ringtone_ref.strip().lower()
         for rt in cached:
             all_ids = [str(x) for x in (rt.get("all_ids") or [])]
@@ -487,15 +647,36 @@ class UniFiProtectClient:
                 or ringtone_ref in all_ids
                 or ref_lower == str(rt.get("name") or "").strip().lower()
             ):
-                if target == "doorbell" and rt.get("doorbell_ringtone_id"):
-                    return str(rt["doorbell_ringtone_id"])
-                if target == "chime" and rt.get("chime_ringtone_id"):
-                    return str(rt["chime_ringtone_id"])
-                return str(rt.get("id") or ringtone_ref)
-        return ringtone_ref
+                return rt
+        return None
+
+    def resolve_ringtone_id(self, ringtone_ref: str, target: str = "chime") -> str:
+        """Resolve any tone identifier (chime ID, doorbell ID, bootstrap ID, or name) to the target device's exact ID."""
+        rt = self._find_cached_ringtone(ringtone_ref)
+        if not rt:
+            return ringtone_ref
+        if target == "doorbell" and rt.get("doorbell_ringtone_id"):
+            return str(rt["doorbell_ringtone_id"])
+        if target == "chime" and rt.get("chime_ringtone_id"):
+            return str(rt["chime_ringtone_id"])
+        return str(rt.get("id") or ringtone_ref)
+
+    def resolve_ringtone_name(self, ringtone_ref: str) -> str:
+        """Return human-readable tone name for activity logs."""
+        rt = self._find_cached_ringtone(ringtone_ref)
+        if rt and rt.get("name"):
+            return str(rt["name"])
+        return ringtone_ref[:16] if ringtone_ref else "unbekannt"
+
+    def _device_name(self, kind: str, device_id: str) -> str:
+        devices = self.store.get_devices()
+        for item in devices.get(kind, []):
+            if item.get("id") == device_id and item.get("name"):
+                return str(item["name"])
+        return device_id[:8]
 
     async def discover(self) -> dict[str, Any]:
-        """Discover all Chimes, Doorbells (including G6 Entry), and Ringtones from UniFi Protect."""
+        """Discover all Chimes, Doorbells (including G6 Entry), and Ringtones concurrently."""
         cfg = self._cfg()
         has_key = bool(cfg.get("api_key"))
         has_local = bool(cfg.get("username") and cfg.get("password"))
@@ -503,38 +684,74 @@ class UniFiProtectClient:
         int_chimes: list[dict[str, Any]] = []
         int_cameras: list[dict[str, Any]] = []
         bootstrap: dict[str, Any] = {}
+        file_ringtones: list[dict[str, Any]] = []
         errors: list[str] = []
 
-        if has_key:
-            try:
-                r_chimes = await self.integration_request("GET", "/proxy/protect/integration/v1/chimes")
-                if r_chimes.status_code < 400:
-                    payload = r_chimes.json()
-                    int_chimes = payload if isinstance(payload, list) else payload.get("data", [])
-                else:
-                    errors.append(f"Integration API /chimes: HTTP {r_chimes.status_code}")
-            except Exception as exc:
-                errors.append(f"Integration API /chimes: {exc}")
-
-            try:
-                r_cams = await self.integration_request("GET", "/proxy/protect/integration/v1/cameras")
-                if r_cams.status_code < 400:
-                    payload = r_cams.json()
-                    int_cameras = payload if isinstance(payload, list) else payload.get("data", [])
-                else:
-                    errors.append(f"Integration API /cameras: HTTP {r_cams.status_code}")
-            except Exception as exc:
-                errors.append(f"Integration API /cameras: {exc}")
-
+        # Warm local session once before parallel local requests
+        local_ready = False
         if has_local:
             try:
-                r_boot = await self.local_request("GET", "/proxy/protect/api/bootstrap")
-                if r_boot.status_code < 400:
-                    bootstrap = r_boot.json()
-                else:
-                    errors.append(f"Lokale API /bootstrap: HTTP {r_boot.status_code}")
+                await self.ensure_local_session(force=False)
+                local_ready = True
             except Exception as exc:
-                errors.append(f"Lokale API /bootstrap: {exc}")
+                errors.append(f"Lokale API Login: {exc}")
+
+        async def _fetch_int_chimes() -> list[dict[str, Any]]:
+            resp = await self.integration_request("GET", "/proxy/protect/integration/v1/chimes")
+            if resp.status_code >= 400:
+                raise RuntimeError(f"HTTP {resp.status_code}")
+            payload = _safe_json(resp, "/integration/v1/chimes")
+            return payload if isinstance(payload, list) else payload.get("data", [])
+
+        async def _fetch_int_cameras() -> list[dict[str, Any]]:
+            resp = await self.integration_request("GET", "/proxy/protect/integration/v1/cameras")
+            if resp.status_code >= 400:
+                raise RuntimeError(f"HTTP {resp.status_code}")
+            payload = _safe_json(resp, "/integration/v1/cameras")
+            return payload if isinstance(payload, list) else payload.get("data", [])
+
+        async def _fetch_bootstrap() -> dict[str, Any]:
+            resp = await self.local_request("GET", "/proxy/protect/api/bootstrap")
+            if resp.status_code >= 400:
+                raise RuntimeError(f"HTTP {resp.status_code}")
+            payload = _safe_json(resp, "/api/bootstrap")
+            return payload if isinstance(payload, dict) else {}
+
+        async def _fetch_file_ringtones() -> list[dict[str, Any]]:
+            resp = await self.local_request("GET", "/proxy/protect/api/files/ringtones")
+            if resp.status_code >= 400:
+                return []
+            payload = _safe_json(resp, "/api/files/ringtones")
+            return payload if isinstance(payload, list) else []
+
+        tasks: list[tuple[str, Any]] = []
+        if has_key:
+            tasks.append(("int_chimes", _fetch_int_chimes()))
+            tasks.append(("int_cameras", _fetch_int_cameras()))
+        if local_ready:
+            tasks.append(("bootstrap", _fetch_bootstrap()))
+            tasks.append(("file_ringtones", _fetch_file_ringtones()))
+
+        if tasks:
+            results = await asyncio.gather(*(coro for _, coro in tasks), return_exceptions=True)
+            for (name, _), res in zip(tasks, results):
+                if isinstance(res, Exception):
+                    if name == "int_chimes":
+                        errors.append(f"Integration API /chimes: {res}")
+                    elif name == "int_cameras":
+                        errors.append(f"Integration API /cameras: {res}")
+                    elif name == "bootstrap":
+                        errors.append(f"Lokale API /bootstrap: {res}")
+                    # /api/files/ringtones is optional on older Protect versions
+                    continue
+                if name == "int_chimes":
+                    int_chimes = res
+                elif name == "int_cameras":
+                    int_cameras = res
+                elif name == "bootstrap":
+                    bootstrap = res
+                elif name == "file_ringtones":
+                    file_ringtones = res
 
         # Merge Chimes (prefer Integration API ringSettings + enrich with bootstrap metadata)
         boot_chimes_by_id = {c["id"]: c for c in (bootstrap.get("chimes") or []) if isinstance(c, dict) and c.get("id")}
@@ -568,7 +785,6 @@ class UniFiProtectClient:
         boot_cams_by_id = {c["id"]: c for c in (bootstrap.get("cameras") or []) if isinstance(c, dict) and c.get("id")}
         int_cams_by_id = {c["id"]: c for c in int_cameras if isinstance(c, dict) and c.get("id")}
         all_cam_ids = list(dict.fromkeys(list(boot_cams_by_id.keys()) + list(int_cams_by_id.keys())))
-
         paired_cam_ids = {cam_id for ch in chimes for cam_id in ch.get("camera_ids", [])}
 
         doorbells: list[dict[str, Any]] = []
@@ -604,25 +820,14 @@ class UniFiProtectClient:
                 }
             )
 
-        file_ringtones: list[dict[str, Any]] = []
-        if has_local:
-            try:
-                r_frt = await self.local_request("GET", "/proxy/protect/api/files/ringtones")
-                if r_frt.status_code < 400:
-                    frt_json = r_frt.json()
-                    if isinstance(frt_json, list):
-                        file_ringtones = frt_json
-            except Exception:
-                pass
-
         ringtones = self._extract_ringtones(bootstrap, chimes, file_ringtones=file_ringtones)
 
-        # Also probe separate /api/ringtones endpoint if neither files/ringtones nor bootstrap had entries
-        if has_local and not file_ringtones and not any(r.get("nvr_type") != "referenced" for r in ringtones):
+        # Fallback probe on /api/ringtones if neither files/ringtones nor bootstrap returned catalog entries
+        if local_ready and not file_ringtones and not any(r.get("nvr_type") != "referenced" for r in ringtones):
             try:
                 r_rt = await self.local_request("GET", "/proxy/protect/api/ringtones")
                 if r_rt.status_code < 400:
-                    rt_json = r_rt.json()
+                    rt_json = _safe_json(r_rt, "/api/ringtones")
                     if isinstance(rt_json, list):
                         ringtones = self._extract_ringtones({"ringtones": rt_json}, chimes)
             except Exception:
@@ -662,17 +867,19 @@ class UniFiProtectClient:
         cfg = self._cfg()
         use_integration = bool(cfg.get("api_key"))
         resolved_ringtone_id = self.resolve_ringtone_id(ringtone_id, target="chime")
+        tone_label = self.resolve_ringtone_name(resolved_ringtone_id)
+        chime_label = self._device_name("chimes", chime_id)
 
         # First fetch current chime state so we preserve all other paired doorbells/fields
         current_chime: dict[str, Any] = {}
         if use_integration:
             r_get = await self.integration_request("GET", f"/proxy/protect/integration/v1/chimes/{chime_id}")
             if r_get.status_code < 400:
-                current_chime = r_get.json()
+                current_chime = _safe_json(r_get, f"GET chime {chime_id}")
         if not current_chime and cfg.get("username") and cfg.get("password"):
             r_get = await self.local_request("GET", f"/proxy/protect/api/chimes/{chime_id}")
             if r_get.status_code < 400:
-                current_chime = r_get.json()
+                current_chime = _safe_json(r_get, f"GET local chime {chime_id}")
 
         ring_settings: list[dict[str, Any]] = copy.deepcopy(current_chime.get("ringSettings") or [])
         cam_ids: list[str] = list(current_chime.get("cameraIds") or [])
@@ -725,10 +932,9 @@ class UniFiProtectClient:
             if resp.status_code < 400:
                 self.store.add_log(
                     "info",
-                    f"Chime-Ton per offizieller API gesetzt (Chime {chime_id[:6]}, Ton {ringtone_id[:10]})",
+                    f"Chime-Ton per offizieller API gesetzt ({chime_label}: '{tone_label}')",
                 )
-                return {"success": True, "method": "integration_api", "data": resp.json()}
-            # If integration API rejected, try local fallback if configured
+                return {"success": True, "method": "integration_api", "data": _safe_json(resp, "PATCH chime")}
             if not (cfg.get("username") and cfg.get("password")):
                 raise RuntimeError(
                     f"Chime PATCH (Integration API) fehlgeschlagen: HTTP {resp.status_code} – {resp.text[:300]}"
@@ -744,9 +950,9 @@ class UniFiProtectClient:
             raise RuntimeError(f"Chime PATCH (Lokale API) fehlgeschlagen: HTTP {resp.status_code} – {resp.text[:300]}")
         self.store.add_log(
             "info",
-            f"Chime-Ton per lokaler Protect-API gesetzt (Chime {chime_id[:6]}, Ton {ringtone_id[:10]})",
+            f"Chime-Ton per lokaler Protect-API gesetzt ({chime_label}: '{tone_label}')",
         )
-        return {"success": True, "method": "local_api", "data": resp.json()}
+        return {"success": True, "method": "local_api", "data": _safe_json(resp, "PATCH local chime")}
 
     async def play_chime_test(
         self,
@@ -799,7 +1005,7 @@ class UniFiProtectClient:
         r_cam = await self.local_request("GET", f"/proxy/protect/api/cameras/{camera_id}")
         if r_cam.status_code >= 400:
             raise RuntimeError(f"Kamera konnte nicht gelesen werden: HTTP {r_cam.status_code}")
-        raw_cam = r_cam.json()
+        raw_cam = _safe_json(r_cam, f"GET camera {camera_id}")
 
         payload: dict[str, Any] = {}
         if ring_volume is not None or repeat_times is not None:
@@ -857,15 +1063,17 @@ class UniFiProtectClient:
                 f"Doorbell PATCH fehlgeschlagen (HTTP {resp.status_code}, Feld '{used_field_path}'): {resp.text[:300]}"
             )
 
+        cam_label = raw_cam.get("name") or self._device_name("doorbells", camera_id)
+        tone_label = self.resolve_ringtone_name(resolved_ringtone_id) if resolved_ringtone_id else "unverändert"
         self.store.add_log(
             "info",
-            f"G6 Entry / Türklingel aktualisiert (Kamera {camera_id[:6]}, Ton {resolved_ringtone_id or 'unverändert'})",
+            f"Türklingel aktualisiert ({cam_label}: '{tone_label}')",
         )
         return {
             "success": True,
             "field_path": used_field_path,
             "ringtone_id": resolved_ringtone_id,
-            "data": resp.json(),
+            "data": _safe_json(resp, "PATCH camera"),
         }
 
     # --- Upload MP3 Ringtone Directly to UniFi Protect ---
@@ -885,7 +1093,8 @@ class UniFiProtectClient:
             candidates.append((custom_ep, "file"))
         candidates.extend(UPLOAD_ENDPOINT_CANDIDATES)
 
-        filename = f"{display_name.replace(' ', '_')}.mp3"
+        safe_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", display_name or "").strip("_") or "CustomTone"
+        filename = f"{safe_stem}.mp3"
         attempts: list[dict[str, Any]] = []
 
         for endpoint, field_name in candidates:
@@ -911,14 +1120,12 @@ class UniFiProtectClient:
                     }
                 )
                 if resp.status_code < 400:
-                    data = {}
+                    data: Any = {}
                     try:
                         data = resp.json()
                     except Exception:
                         pass
-                    ringtone_id = None
-                    if isinstance(data, dict):
-                        ringtone_id = data.get("id") or data.get("ringtoneId") or data.get("name")
+                    ringtone_id = _extract_uploaded_ringtone_id(data)
                     self.store.add_log(
                         "info",
                         f"MP3 '{display_name}' direkt nach UniFi Protect hochgeladen ({endpoint})",
@@ -970,9 +1177,8 @@ class UniFiProtectClient:
                     resp = await self.integration_request("GET", path)
                     entry: dict[str, Any] = {"status": resp.status_code}
                     if resp.status_code < 400:
-                        body = resp.json()
+                        body = _safe_json(resp, path)
                         if name == "cameras" and isinstance(body, list):
-                            # Focus on doorbells/entry cameras
                             cams = [
                                 c for c in body
                                 if "entry" in str(c.get("type", "")).lower()
@@ -991,7 +1197,7 @@ class UniFiProtectClient:
             try:
                 r_boot = await self.local_request("GET", "/proxy/protect/api/bootstrap")
                 if r_boot.status_code < 400:
-                    boot = r_boot.json()
+                    boot = _safe_json(r_boot, "/api/bootstrap")
                     nvr = boot.get("nvr") or {}
                     doorbell_cams = [
                         c for c in (boot.get("cameras") or [])
@@ -1057,7 +1263,9 @@ class UniFiProtectClient:
                     resp = await self.local_request("GET", path)
                     report["local_api"][name] = {
                         "status": resp.status_code,
-                        "sample": sanitize_for_diagnostics(resp.json()) if resp.status_code < 400 else resp.text[:180],
+                        "sample": sanitize_for_diagnostics(_safe_json(resp, path))
+                        if resp.status_code < 400
+                        else resp.text[:180],
                     }
                 except Exception as exc:
                     report["local_api"][name] = {"error": str(exc)}

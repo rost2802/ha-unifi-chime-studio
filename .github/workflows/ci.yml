@@ -10,10 +10,10 @@ jobs:
   test-and-docker-build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -22,7 +22,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg
           pip install --upgrade pip
-          pip install -r unifi_chime_studio/requirements.txt pyyaml
+          pip install -r unifi_chime_studio/requirements.txt pyyaml ruff
+
+      - name: Lint Python code with ruff
+        run: ruff check unifi_chime_studio/app tests
 
       - name: Validate YAML & JavaScript syntax
         run: |

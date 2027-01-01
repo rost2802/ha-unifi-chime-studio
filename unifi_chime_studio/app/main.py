@@ -6,20 +6,54 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
-from .audio_studio import AudioStudio, safe_filename_stem
+from . import APP_VERSION
+from .audio_studio import AudioStudio, MAX_UPLOAD_BYTES, safe_filename_stem
 from .config_store import ConfigStore
 from .mqtt_bridge import MqttBridge
 from .protect_client import UniFiProtectClient
-from .scheduler import PresetScheduler
+from .scheduler import PresetScheduler, validate_schedule_date, validate_schedule_time
 
 
-APP_VERSION = "1.2.1"
 STATIC_DIR = Path(__file__).parent / "static"
+PROTECT_CREDENTIAL_KEYS = {"protect_host", "verify_ssl", "api_key", "username", "password"}
+
+
+def _map_http_error(exc: Exception) -> HTTPException:
+    """Translate domain and upstream errors into accurate HTTP status codes."""
+    if isinstance(exc, HTTPException):
+        return exc
+    if isinstance(exc, (FileNotFoundError, KeyError)):
+        detail = exc.args[0] if exc.args else str(exc)
+        return HTTPException(status_code=404, detail=str(detail))
+    if isinstance(exc, ValueError):
+        return HTTPException(status_code=400, detail=str(exc))
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+        return HTTPException(status_code=504, detail=f"Zeitüberschreitung bei externer Anfrage: {exc}")
+    if isinstance(exc, (httpx.HTTPError, RuntimeError)):
+        return HTTPException(status_code=502, detail=str(exc))
+    return HTTPException(status_code=500, detail=str(exc))
+
+
+async def _read_upload_limited(upload: UploadFile, max_bytes: int = MAX_UPLOAD_BYTES) -> bytes:
+    """Read an uploaded file in chunks and reject immediately if it exceeds `max_bytes`."""
+    buf = bytearray()
+    while True:
+        chunk = await upload.read(65536)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Datei überschreitet das Limit von {max_bytes // (1024 * 1024)} MB.",
+            )
+    return bytes(buf)
 
 
 class SettingsUpdate(BaseModel):
@@ -33,7 +67,7 @@ class SettingsUpdate(BaseModel):
     mqtt_enabled: bool | None = None
     mqtt_auto_supervisor: bool | None = None
     mqtt_host: str | None = None
-    mqtt_port: int | None = None
+    mqtt_port: int | None = Field(default=None, ge=1, le=65535)
     mqtt_username: str | None = None
     mqtt_password: str | None = None
     mqtt_topic_prefix: str | None = None
@@ -45,7 +79,7 @@ class SettingsUpdate(BaseModel):
 
 class ChimeToneRequest(BaseModel):
     camera_id: str | None = None
-    ringtone_id: str
+    ringtone_id: str = Field(min_length=1)
     volume: int | None = Field(default=None, ge=0, le=100)
     repeat_times: int | None = Field(default=None, ge=1, le=10)
 
@@ -64,34 +98,49 @@ class DoorbellToneRequest(BaseModel):
 
 
 class UrlDownloadRequest(BaseModel):
-    url: str
+    url: str = Field(min_length=4)
     title: str | None = None
 
 
 class ProcessAudioRequest(BaseModel):
     name: str | None = None
-    start_sec: float = 0.0
-    end_sec: float | None = None
-    fade_in: float = 0.0
-    fade_out: float = 0.0
-    volume_db: float = 0.0
+    start_sec: float = Field(default=0.0, ge=0.0)
+    end_sec: float | None = Field(default=None, ge=0.0)
+    fade_in: float = Field(default=0.0, ge=0.0, le=10.0)
+    fade_out: float = Field(default=0.0, ge=0.0, le=10.0)
+    volume_db: float = Field(default=0.0, ge=-24.0, le=24.0)
     normalize: bool = False
+
+
+class PresetChimeItem(BaseModel):
+    chime_id: str = Field(min_length=1)
+    camera_id: str | None = None
+    ringtone_id: str = Field(min_length=1)
+    volume: int | None = Field(default=None, ge=0, le=100)
+    repeat_times: int | None = Field(default=None, ge=1, le=10)
+
+
+class PresetDoorbellItem(BaseModel):
+    camera_id: str = Field(min_length=1)
+    ringtone_id: str | None = None
+    ring_volume: int | None = Field(default=None, ge=0, le=100)
+    repeat_times: int | None = Field(default=None, ge=1, le=10)
 
 
 class PresetPayload(BaseModel):
     id: str | None = None
-    name: str
-    description: str = ""
-    icon: str = "🎵"
+    name: str = Field(min_length=1, max_length=80)
+    description: str = Field(default="", max_length=240)
+    icon: str = Field(default="🎵", max_length=8)
     is_default: bool = False
-    chimes: list[dict[str, Any]] = Field(default_factory=list)
-    doorbells: list[dict[str, Any]] = Field(default_factory=list)
+    chimes: list[PresetChimeItem] = Field(default_factory=list)
+    doorbells: list[PresetDoorbellItem] = Field(default_factory=list)
 
 
 class SchedulePayload(BaseModel):
     id: str | None = None
-    name: str
-    preset_id: str
+    name: str = Field(min_length=1, max_length=80)
+    preset_id: str = Field(min_length=1)
     enabled: bool = True
     recurring: bool = True
     start_date: str = ""
@@ -99,7 +148,24 @@ class SchedulePayload(BaseModel):
     start_time: str = ""
     end_time: str = ""
     weekdays: list[int] = Field(default_factory=list)
-    priority: int = 10
+    priority: int = Field(default=10, ge=1, le=100)
+
+    @model_validator(mode="after")
+    def validate_ranges(self) -> SchedulePayload:
+        self.start_date = validate_schedule_date(self.start_date, self.recurring)
+        self.end_date = validate_schedule_date(self.end_date, self.recurring)
+        if bool(self.start_date) != bool(self.end_date):
+            raise ValueError("Bitte entweder Start- UND Enddatum angeben oder beide leer lassen.")
+
+        self.start_time = validate_schedule_time(self.start_time)
+        self.end_time = validate_schedule_time(self.end_time)
+        if bool(self.start_time) != bool(self.end_time):
+            raise ValueError("Bitte entweder Start- UND End-Uhrzeit angeben oder beide leer lassen.")
+
+        for day in self.weekdays:
+            if not (0 <= int(day) <= 6):
+                raise ValueError("Wochentage müssen zwischen 0 (Mo) und 6 (So) liegen.")
+        return self
 
 
 def create_app(data_dir: Path | None = None) -> FastAPI:
@@ -107,6 +173,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     protect = UniFiProtectClient(store)
     audio = AudioStudio(store)
     mqtt_bridge: MqttBridge | None = None
+    cached_index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
 
     async def _on_state_changed() -> None:
         if mqtt_bridge:
@@ -129,6 +196,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         yield
         await scheduler.stop()
         await mqtt_bridge.stop()
+        await protect.close()
 
     app = FastAPI(title="UniFi Chime Studio", version=APP_VERSION, lifespan=lifespan)
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -142,7 +210,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.get("/", response_class=HTMLResponse)
     async def index() -> HTMLResponse:
-        return HTMLResponse((STATIC_DIR / "index.html").read_text(encoding="utf-8"))
+        return HTMLResponse(cached_index_html)
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
@@ -175,10 +243,16 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.put("/api/settings")
     async def update_settings(payload: SettingsUpdate) -> dict[str, Any]:
-        updates = payload.model_dump(exclude_none=True)
-        public = store.update_settings(updates)
+        try:
+            updates = payload.model_dump(exclude_none=True)
+            public = store.update_settings(updates)
+        except Exception as exc:
+            raise _map_http_error(exc) from exc
+
+        if PROTECT_CREDENTIAL_KEYS.intersection(updates.keys()):
+            await protect.reset_session()
+
         store.add_log("info", "Einstellungen gespeichert")
-        # Refresh MQTT if any mqtt field changed
         if any(k.startswith("mqtt_") for k in updates):
             await mqtt_bridge.reconnect()
         await mqtt_bridge.publish_discovery_and_state()
@@ -193,14 +267,14 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             await mqtt_bridge.publish_discovery_and_state()
             return result
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise _map_http_error(exc) from exc
 
     @app.get("/api/protect/diagnostics")
     async def protect_diagnostics() -> dict[str, Any]:
         try:
             return await protect.run_diagnostics()
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise _map_http_error(exc) from exc
 
     @app.post("/api/protect/chimes/{chime_id}/tone")
     async def set_chime_tone(chime_id: str, body: ChimeToneRequest) -> dict[str, Any]:
@@ -217,7 +291,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             await mqtt_bridge.publish_discovery_and_state()
             return res
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise _map_http_error(exc) from exc
 
     @app.post("/api/protect/chimes/{chime_id}/test")
     async def test_chime(chime_id: str, body: ChimeTestRequest) -> dict[str, Any]:
@@ -229,7 +303,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 repeat_times=body.repeat_times,
             )
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise _map_http_error(exc) from exc
 
     @app.post("/api/protect/doorbells/{camera_id}/tone")
     async def set_doorbell_tone(camera_id: str, body: DoorbellToneRequest) -> dict[str, Any]:
@@ -246,7 +320,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             await mqtt_bridge.publish_discovery_and_state()
             return res
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise _map_http_error(exc) from exc
 
     # --- Audio Studio: Upload, URL/yt-dlp, MyInstants, Trim/Fade, Download, Push to Protect ---
 
@@ -260,7 +334,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         title: str | None = Form(default=None),
     ) -> dict[str, Any]:
         try:
-            content = await file.read()
+            content = await _read_upload_limited(file)
             return await audio.save_upload(
                 filename=file.filename or "sound.mp3",
                 content=content,
@@ -268,14 +342,14 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 source="upload",
             )
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise _map_http_error(exc) from exc
 
     @app.post("/api/sounds/download-url")
     async def download_url(body: UrlDownloadRequest) -> dict[str, Any]:
         try:
             return await audio.download_from_url(url=body.url, title=body.title)
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise _map_http_error(exc) from exc
 
     @app.get("/api/sounds/myinstants")
     async def search_myinstants(q: str = Query(default="")) -> list[dict[str, Any]]:
@@ -297,17 +371,15 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 volume_db=body.volume_db,
                 normalize=body.normalize,
             )
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise _map_http_error(exc) from exc
 
     @app.get("/api/sounds/{sound_id}/stream")
     async def stream_sound(sound_id: str, raw: bool = Query(default=False)) -> FileResponse:
         try:
             path = audio.get_audio_file(sound_id, raw=raw)
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise _map_http_error(exc) from exc
         media_type = "audio/mpeg" if path.suffix.lower() == ".mp3" else "application/octet-stream"
         return FileResponse(path, media_type=media_type)
 
@@ -318,8 +390,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Sound nicht gefunden.")
         try:
             path = audio.get_audio_file(sound_id, raw=False)
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise _map_http_error(exc) from exc
         fname = f"{safe_filename_stem(sound.get('name') or 'CustomTone')}.mp3"
         return FileResponse(path, media_type="audio/mpeg", filename=fname)
 
@@ -339,7 +411,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 await mqtt_bridge.publish_discovery_and_state()
             return result
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise _map_http_error(exc) from exc
 
     @app.delete("/api/sounds/{sound_id}")
     async def delete_sound(sound_id: str) -> dict[str, Any]:
@@ -355,14 +427,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.post("/api/presets")
     async def save_preset(body: PresetPayload) -> dict[str, Any]:
-        data = body.model_dump()
-        # Only one default preset at a time
-        if data.get("is_default"):
-            for existing in store.list_presets():
-                if existing.get("is_default") and existing.get("id") != data.get("id"):
-                    existing["is_default"] = False
-                    store.upsert_preset(existing)
-        saved = store.upsert_preset(data)
+        saved = store.upsert_preset(body.model_dump())
         await mqtt_bridge.publish_discovery_and_state()
         return saved
 
@@ -376,12 +441,12 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     @app.post("/api/presets/{preset_id}/apply")
     async def apply_preset(preset_id: str) -> dict[str, Any]:
         try:
-            res = await scheduler.apply_preset(preset_id, reason="GUI")
+            res = await scheduler.apply_preset(preset_id, reason="GUI", notify=False)
             await protect.discover()
             await mqtt_bridge.publish_discovery_and_state()
             return res
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise _map_http_error(exc) from exc
 
     @app.get("/api/schedules")
     async def list_schedules() -> list[dict[str, Any]]:
@@ -389,6 +454,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.post("/api/schedules")
     async def save_schedule(body: SchedulePayload) -> dict[str, Any]:
+        if not store.get_preset(body.preset_id):
+            raise HTTPException(status_code=404, detail="Ausgewähltes Ziel-Preset nicht gefunden.")
         saved = store.upsert_schedule(body.model_dump())
         await mqtt_bridge.publish_discovery_and_state()
         return saved
@@ -403,9 +470,12 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     @app.post("/api/schedules/evaluate")
     async def evaluate_schedules(force: bool = Query(default=True)) -> dict[str, Any]:
         try:
-            return await scheduler.evaluate_once(force=force)
+            res = await scheduler.evaluate_once(force=force, notify=False)
+            if not res.get("skipped") and not res.get("unchanged"):
+                await protect.discover()
+            await mqtt_bridge.publish_discovery_and_state()
+            return res
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise _map_http_error(exc) from exc
 
     return app
-

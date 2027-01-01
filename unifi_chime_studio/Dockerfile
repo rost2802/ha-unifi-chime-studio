@@ -15,6 +15,7 @@ COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r /app/requirements.txt
 
+COPY config.yaml /app/config.yaml
 COPY app /app/app
 COPY run.sh /app/run.sh
 RUN chmod +x /app/run.sh

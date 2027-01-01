@@ -22,6 +22,7 @@ from .config_store import ConfigStore
 ALLOWED_EXTENSIONS = {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".webm", ".aac", ".opus"}
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB source limit
 PROTECT_MAX_BYTES = 950 * 1024       # Stay safely under UniFi Protect's 1 MB MP3 limit
+MAX_REDIRECTS = 5
 
 
 def sanitize_protect_name(raw_name: str) -> str:
@@ -41,7 +42,7 @@ def safe_filename_stem(raw_name: str) -> str:
 
 
 def validate_external_url(url: str) -> str:
-    """Basic SSRF protection: only allow public http/https URLs."""
+    """SSRF protection: only allow public http/https URLs (non-private, non-loopback)."""
     parsed = urlparse((url or "").strip())
     if parsed.scheme not in ("http", "https"):
         raise ValueError("Nur http:// und https:// URLs sind erlaubt.")
@@ -59,6 +60,11 @@ def validate_external_url(url: str) -> str:
     except socket.gaierror as exc:
         raise ValueError(f"Host konnte nicht aufgelöst werden: {host}") from exc
     return parsed.geturl()
+
+
+async def validate_external_url_async(url: str) -> str:
+    """Run DNS-based SSRF check off the asyncio event loop."""
+    return await asyncio.to_thread(validate_external_url, url)
 
 
 def probe_audio(file_path: Path) -> dict[str, Any]:
@@ -300,30 +306,52 @@ class AudioStudio:
         )
         return sound
 
+    async def _download_direct_safe(self, clean_url: str) -> tuple[bytes, str]:
+        """Stream a direct audio file while re-validating every redirect target against SSRF."""
+        current_url = clean_url
+        headers = {"User-Agent": "UniFiChimeStudio/1.3"}
+        async with httpx.AsyncClient(follow_redirects=False, timeout=30.0) as client:
+            for _ in range(MAX_REDIRECTS + 1):
+                async with client.stream("GET", current_url, headers=headers) as resp:
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        loc = resp.headers.get("location")
+                        if not loc:
+                            raise ValueError("Ungültige Weiterleitung ohne Ziel-URL.")
+                        next_url = urljoin(current_url, loc)
+                        current_url = await validate_external_url_async(next_url)
+                        continue
+
+                    resp.raise_for_status()
+                    content_len = resp.headers.get("content-length")
+                    if content_len and content_len.isdigit() and int(content_len) > MAX_UPLOAD_BYTES:
+                        raise ValueError("Heruntergeladene Datei ist größer als 50 MB.")
+
+                    buf = bytearray()
+                    async for chunk in resp.aiter_bytes(chunk_size=65536):
+                        buf.extend(chunk)
+                        if len(buf) > MAX_UPLOAD_BYTES:
+                            raise ValueError("Heruntergeladene Datei ist größer als 50 MB.")
+                    return bytes(buf), current_url
+
+        raise ValueError("Zu viele Weiterleitungen beim Herunterladen der Audiodatei.")
+
     async def download_from_url(self, url: str, title: str | None = None) -> dict[str, Any]:
         """Download direct audio file or extract audio via yt-dlp (YouTube, SoundCloud, etc.)."""
-        clean_url = validate_external_url(url)
+        clean_url = await validate_external_url_async(url)
         parsed = urlparse(clean_url)
         path_ext = Path(parsed.path).suffix.lower()
 
-        # Fast path: direct audio file link
+        # Fast path: direct audio file link (with SSRF-checked redirects + streaming size cap)
         if path_ext in ALLOWED_EXTENSIONS:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as client:
-                resp = await client.get(
-                    clean_url,
-                    headers={"User-Agent": "UniFiChimeStudio/1.0"},
-                )
-                resp.raise_for_status()
-                if len(resp.content) > MAX_UPLOAD_BYTES:
-                    raise ValueError("Heruntergeladene Datei ist größer als 50 MB.")
-                fname = Path(parsed.path).name or "download.mp3"
-                return await self.save_upload(
-                    filename=fname,
-                    content=resp.content,
-                    title=title or Path(fname).stem,
-                    source="url",
-                    source_url=clean_url,
-                )
+            content, final_url = await self._download_direct_safe(clean_url)
+            fname = Path(urlparse(final_url).path).name or Path(parsed.path).name or "download.mp3"
+            return await self.save_upload(
+                filename=fname,
+                content=content,
+                title=title or Path(fname).stem,
+                source="url",
+                source_url=clean_url,
+            )
 
         # yt-dlp path for YouTube / audio pages
         tmp_id = str(uuid.uuid4())[:10]
@@ -333,6 +361,8 @@ class AudioStudio:
             cmd = [
                 "yt-dlp",
                 "--no-playlist",
+                "--proto",
+                "http,https",
                 "--max-filesize",
                 "45M",
                 "--extract-audio",
@@ -354,7 +384,6 @@ class AudioStudio:
                 raise RuntimeError(f"yt-dlp Download fehlgeschlagen: {err_tail}")
             lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
             if len(lines) < 2:
-                # Fallback: locate generated file
                 matches = list(self.store.raw_audio_dir.glob(f"ytdl_{tmp_id}.*"))
                 if not matches:
                     raise RuntimeError("yt-dlp hat keine Audiodatei erzeugt.")

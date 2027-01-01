@@ -1,5 +1,5 @@
 name: "UniFi Chime Studio"
-version: "1.2.1"
+version: "1.3.0"
 slug: "unifi_chime_studio"
 description: "Klingeltöne, Audio-Studio, MP3-Download & Saison-Zeitpläne für UniFi Protect Smart Chimes & Türklingeln (z. B. G6 Entry)"
 url: "https://github.com/rost2802/ha-unifi-chime-studio"

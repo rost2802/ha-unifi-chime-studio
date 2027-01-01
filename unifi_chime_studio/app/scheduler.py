@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
-from typing import Any, Callable, Awaitable
+from datetime import date, datetime
+from typing import Any, Awaitable, Callable
 from zoneinfo import ZoneInfo
 
 from .config_store import ConfigStore
@@ -12,27 +12,79 @@ from .protect_client import UniFiProtectClient
 
 
 def _parse_mmdd(value: str) -> tuple[int, int] | None:
+    """Parse MM-DD (or YYYY-MM-DD) and validate real calendar month/day bounds."""
     if not value:
         return None
     parts = value.strip().split("-")
     try:
         if len(parts) == 2:
-            return int(parts[0]), int(parts[1])
-        if len(parts) == 3:
-            return int(parts[1]), int(parts[2])
+            month, day = int(parts[0]), int(parts[1])
+        elif len(parts) == 3:
+            year, month, day = int(parts[0]), int(parts[1]), int(parts[2])
+            date(year, month, day)
+            return month, day
+        else:
+            return None
+        # Validate against leap year 2024 so 02-29 is allowed while 02-30 / 13-01 are rejected
+        date(2024, month, day)
+        return month, day
     except ValueError:
         return None
-    return None
+
+
+def _parse_ymd(value: str) -> date | None:
+    if not value:
+        return None
+    parts = value.strip().split("-")
+    if len(parts) != 3:
+        return None
+    try:
+        return date(int(parts[0]), int(parts[1]), int(parts[2]))
+    except ValueError:
+        return None
 
 
 def _parse_hhmm(value: str) -> int | None:
+    """Parse HH:MM and validate 00:00..23:59 bounds."""
     if not value:
         return None
     parts = value.strip().split(":")
-    try:
-        return int(parts[0]) * 60 + int(parts[1])
-    except (ValueError, IndexError):
+    if len(parts) != 2:
         return None
+    try:
+        hour, minute = int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return hour * 60 + minute
+
+
+def validate_schedule_date(value: str, recurring: bool) -> str:
+    """Validate and normalize a schedule date string (empty allowed)."""
+    cleaned = (value or "").strip()
+    if not cleaned:
+        return ""
+    if recurring:
+        parsed = _parse_mmdd(cleaned)
+        if not parsed:
+            raise ValueError(f"Ungültiges Datum '{cleaned}' (erwartet MM-TT, z. B. 12-24).")
+        return f"{parsed[0]:02d}-{parsed[1]:02d}"
+    parsed_ymd = _parse_ymd(cleaned)
+    if not parsed_ymd:
+        raise ValueError(f"Ungültiges Datum '{cleaned}' (erwartet JJJJ-MM-TT, z. B. 2026-12-24).")
+    return parsed_ymd.isoformat()
+
+
+def validate_schedule_time(value: str) -> str:
+    """Validate and normalize a schedule time string HH:MM (empty allowed)."""
+    cleaned = (value or "").strip()
+    if not cleaned:
+        return ""
+    parsed = _parse_hhmm(cleaned)
+    if parsed is None:
+        raise ValueError(f"Ungültige Uhrzeit '{cleaned}' (erwartet HH:MM, z. B. 22:00).")
+    return f"{parsed // 60:02d}:{parsed % 60:02d}"
 
 
 def schedule_matches_now(schedule: dict[str, Any], now: datetime) -> bool:
@@ -54,24 +106,32 @@ def schedule_matches_now(schedule: dict[str, Any], now: datetime) -> bool:
         if recurring:
             s_md = _parse_mmdd(start_date)
             e_md = _parse_mmdd(end_date)
-            if s_md and e_md:
-                cur_md = (now.month, now.day)
-                if s_md <= e_md:
-                    if not (s_md <= cur_md <= e_md):
-                        return False
-                else:
-                    # Wraps across New Year (e.g., 12-20 .. 01-06)
-                    if not (cur_md >= s_md or cur_md <= e_md):
-                        return False
+            if not (s_md and e_md):
+                return False
+            cur_md = (now.month, now.day)
+            if s_md <= e_md:
+                if not (s_md <= cur_md <= e_md):
+                    return False
+            else:
+                # Wraps across New Year (e.g., 12-20 .. 01-06)
+                if not (cur_md >= s_md or cur_md <= e_md):
+                    return False
         else:
-            today_str = now.strftime("%Y-%m-%d")
-            if not (start_date <= today_str <= end_date):
+            s_ymd = _parse_ymd(start_date)
+            e_ymd = _parse_ymd(end_date)
+            if not (s_ymd and e_ymd):
+                return False
+            if not (s_ymd <= now.date() <= e_ymd):
                 return False
 
     # 3. Optional time-of-day window (supports overnight e.g. 22:00 .. 07:00)
-    start_time = _parse_hhmm(schedule.get("start_time") or "")
-    end_time = _parse_hhmm(schedule.get("end_time") or "")
-    if start_time is not None and end_time is not None:
+    raw_st = (schedule.get("start_time") or "").strip()
+    raw_et = (schedule.get("end_time") or "").strip()
+    if raw_st and raw_et:
+        start_time = _parse_hhmm(raw_st)
+        end_time = _parse_hhmm(raw_et)
+        if start_time is None or end_time is None:
+            return False
         cur_min = now.hour * 60 + now.minute
         if start_time <= end_time:
             if not (start_time <= cur_min < end_time):
@@ -99,6 +159,7 @@ class PresetScheduler:
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._apply_lock = asyncio.Lock()
+        self._last_loop_error: str | None = None
 
     def start(self) -> None:
         if self._task and not self._task.done():
@@ -123,7 +184,10 @@ class PresetScheduler:
             tz = ZoneInfo("UTC")
         return datetime.now(tz)
 
-    def resolve_active_schedule(self, now: datetime | None = None) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    def resolve_active_schedule(
+        self,
+        now: datetime | None = None,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         """Return (winning_schedule, target_preset) or (None, default_preset)."""
         ref = now or self._now()
         schedules = self.store.list_schedules()
@@ -160,10 +224,11 @@ class PresetScheduler:
         schedule_id: str | None = None,
         reason: str = "manual",
         now: datetime | None = None,
+        notify: bool = True,
     ) -> dict[str, Any]:
         preset = self.store.get_preset(preset_id)
         if not preset:
-            raise ValueError(f"Preset '{preset_id}' nicht gefunden.")
+            raise KeyError(f"Preset '{preset_id}' nicht gefunden.")
 
         async with self._apply_lock:
             results: list[dict[str, Any]] = []
@@ -226,7 +291,7 @@ class PresetScheduler:
                     f"Preset '{preset.get('name')}' erfolgreich angewendet ({reason})",
                 )
 
-            if self.on_state_changed:
+            if notify and self.on_state_changed:
                 try:
                     await self.on_state_changed()
                 except Exception:
@@ -239,7 +304,12 @@ class PresetScheduler:
                 "errors": errors,
             }
 
-    async def evaluate_once(self, force: bool = False, now: datetime | None = None) -> dict[str, Any]:
+    async def evaluate_once(
+        self,
+        force: bool = False,
+        now: datetime | None = None,
+        notify: bool = True,
+    ) -> dict[str, Any]:
         settings = self.store.get_settings()
         if not settings.get("scheduler_enabled", True) and not force:
             return {"skipped": True, "reason": "scheduler_disabled"}
@@ -250,12 +320,12 @@ class PresetScheduler:
         if not target_preset:
             return {"skipped": True, "reason": "no_matching_or_default_preset"}
 
-        state = self.store.get_state()
+        status = self.store.get_active_status()
         target_pid = target_preset["id"]
         target_sid = winning_schedule["id"] if winning_schedule else None
         cur_key = self.schedule_key(winning_schedule, target_preset)
-        prev_key = state.get("last_schedule_key")
-        manual_override = bool(state.get("manual_override", False))
+        prev_key = status.get("last_schedule_key")
+        manual_override = bool(status.get("manual_override", False))
 
         if not force:
             # Respect manual presets/changes until the active schedule window actually transitions
@@ -263,10 +333,10 @@ class PresetScheduler:
                 return {
                     "unchanged": True,
                     "manual_override": True,
-                    "active_preset_id": state.get("active_preset_id"),
-                    "active_schedule_id": state.get("active_schedule_id"),
+                    "active_preset_id": status.get("active_preset_id"),
+                    "active_schedule_id": status.get("active_schedule_id"),
                 }
-            if state.get("active_preset_id") == target_pid and state.get("active_schedule_id") == target_sid:
+            if status.get("active_preset_id") == target_pid and status.get("active_schedule_id") == target_sid:
                 if prev_key != cur_key:
                     self.store.set_active_status(
                         preset_id=target_pid,
@@ -281,7 +351,13 @@ class PresetScheduler:
                 }
 
         reason = f"Zeitplan: {winning_schedule['name']}" if winning_schedule else "Standard-Preset"
-        return await self.apply_preset(target_pid, schedule_id=target_sid, reason=reason, now=now)
+        return await self.apply_preset(
+            target_pid,
+            schedule_id=target_sid,
+            reason=reason,
+            now=now,
+            notify=notify,
+        )
 
     async def _loop(self) -> None:
         # Initial gentle wait so app starts fast
@@ -294,8 +370,14 @@ class PresetScheduler:
         while not self._stop_event.is_set():
             try:
                 await self.evaluate_once(force=False)
+                if self._last_loop_error is not None:
+                    self.store.add_log("info", "Zeitplan-Prüfung wieder erfolgreich")
+                    self._last_loop_error = None
             except Exception as exc:
-                self.store.add_log("error", "Zeitplan-Prüfung fehlgeschlagen", str(exc))
+                err_text = str(exc)
+                if err_text != self._last_loop_error:
+                    self.store.add_log("error", "Zeitplan-Prüfung fehlgeschlagen", err_text)
+                    self._last_loop_error = err_text
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=60.0)
             except asyncio.TimeoutError:

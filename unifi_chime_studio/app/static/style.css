@@ -222,16 +222,23 @@ code {
   margin-bottom: 4px;
 }
 
+.preset-badge-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
 .card-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(340px, 100%), 1fr));
   gap: 16px;
 }
 
 .studio-import-grid,
 .two-col {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr));
   gap: 16px;
 }
 
@@ -518,7 +525,7 @@ input[type="range"] {
 /* MyInstants & Sound List */
 .myinstants-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr));
   gap: 10px;
 }
 
@@ -599,6 +606,8 @@ input[type="range"] {
   display: block;
   cursor: crosshair;
   border-radius: 6px;
+  touch-action: none;
+  user-select: none;
 }
 
 .waveform-hint {
@@ -760,7 +769,7 @@ input[type="range"] {
 /* In-App Guide */
 .guide-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(380px, 100%), 1fr));
   gap: 16px;
 }
 

@@ -176,7 +176,7 @@ Im Tab **🏠 Geräte & Töne** siehst du alle automatisch erkannten Geräte:
   - **✓ Ton übernehmen** schreibt die Einstellung direkt in UniFi Protect (`PATCH /proxy/protect/integration/v1/chimes/{id}`).
   - **🔔 Testen** löst sofort ein Test-Klingeln auf dem Chime aus.
 - **🚪 Türklingeln (z. B. G6 Entry):**
-  - Klingelton an der Türklingel selbst auswählen, Außen-Lautstärke (`0–100 %`) und Wiederholungen (`repeatTimes`) setzen.
+  - Klingelton direkt an der Türklingel (**EN:** `Doorbell Tone` / **DE Browser:** `Türklingelton` / **DE iOS-App:** `Besucherton`), Außen-Lautstärke (`0–100 %`) und Wiederholungen (`repeatTimes`) setzen.
   - **✓ Direkt in Protect setzen** aktualisiert `speakerSettings.ringtoneId`, `ringVolume` und `repeatTimes` direkt auf der Kamera in UniFi Protect.
 - **🎼 Verfügbare Töne in UniFi Protect:**
   - Zeigt alle synchronisierten Töne inklusive Kompatibilitäts-Hinweis (`Chime + Türklingel`).
@@ -200,7 +200,7 @@ Im Tab **🎚️ Sound-Studio & Download** kannst du neue Klingeltöne direkt au
    - **🔎 Kostenlose Sounds suchen (MyInstants):** Suchbegriff eingeben (z. B. `Christmas`, `Jingle Bells`, `Halloween`, `Doorbell`), direkt mit **▶** vorhören und mit **+ Ins Studio** importieren.
 2. **✂️ Wellenform-Editor:**
    - Nach dem Import öffnet sich der Editor automatisch (oder jederzeit über **✂️ Bearbeiten** in deiner Bibliothek).
-   - **Start & Ende** direkt mit der Maus in der Wellenform ziehen oder exakt in Sekunden eintippen.
+   - **Start & Ende** direkt mit Maus oder Finger (Touch-Unterstützung für Smartphone & Tablet) in der Wellenform ziehen oder exakt in Sekunden eintippen.
    - Optional **Fade-In**, **Fade-Out**, **Lautstärke (`-12 dB` bis `+12 dB`)** und **EBU-R128-Normalisierung** aktivieren.
    - Mit **▶ Ausschnitt vorhören** exakt den gewählten Abschnitt inklusive Fades im Browser anhören.
    - **💾 Rendern & Speichern** konvertiert den Ausschnitt per `ffmpeg` in eine Protect-optimierte **Mono-MP3 (`44.1 kHz`)** und senkt die Bitrate bei Bedarf automatisch (`128k` → `96k` → `64k` → `48k`), damit die Datei zuverlässig **unter dem 1-MB-Limit** von UniFi Protect bleibt.
@@ -208,7 +208,7 @@ Im Tab **🎚️ Sound-Studio & Download** kannst du neue Klingeltöne direkt au
    - **☁️ Zu Protect hochladen:** Versucht den Direkt-Upload über die lokale Protect-API (`/proxy/protect/api/files/ringtones`).
    - **⬇ MP3 (100 % offizieller Fallback):** Lädt die bereits perfekt konvertierte MP3 direkt auf deinen Rechner/dein Handy herunter. Du kannst sie dann 1× im UniFi Protect Web-UI hochladen:
      - **EN:** `Settings (⚙️)` → `System` → `Audio Files` *(oder direkt am Gerät unter `Devices` → `[Türklingel/Chime]` → `Settings` → `Doorbell Tone` / `Chime`)*
-     - **DE:** `Einstellungen (⚙️)` → `System` → `Audiodateien` *(bzw. `Geräte` → `[Türklingel/Gong]` → `Einstellungen` → `Klingelton`)*
+     - **DE:** `Einstellungen (⚙️)` → `System` → `Audiodateien` *(bzw. am Gerät unter Browser: `Türklingelton` / iOS-App: `Besucherton`)*
      Danach in Chime Studio oben rechts auf **↻ Mit Protect synchronisieren** klicken – der Ton steht sofort für alle Geräte, Presets, Zeitpläne und MQTT bereit.
 
 ---

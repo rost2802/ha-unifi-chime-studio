@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import math
+import os
 import shutil
+import stat
 import struct
 import sys
 import tempfile
@@ -21,6 +23,7 @@ sys.path.insert(0, str(APP_ROOT))
 # Allow pure-logic unit tests to run even on minimal hosts without httpx installed
 try:
     import httpx  # noqa: F401
+
     HAS_HTTPX = True
 except ModuleNotFoundError:
     HAS_HTTPX = False
@@ -28,12 +31,24 @@ except ModuleNotFoundError:
     _stub.Cookies = dict
     _stub.AsyncClient = object
     _stub.Response = object
+    _stub.HTTPError = Exception
+    _stub.TimeoutException = TimeoutError
     sys.modules["httpx"] = _stub
 
-from app.audio_studio import AudioStudio, sanitize_protect_name, validate_external_url
-from app.config_store import ConfigStore
-from app.protect_client import UniFiProtectClient, sanitize_for_diagnostics
-from app.scheduler import PresetScheduler, schedule_matches_now
+from app import APP_VERSION  # noqa: E402
+from app.audio_studio import AudioStudio, sanitize_protect_name, validate_external_url  # noqa: E402
+from app.config_store import ConfigStore  # noqa: E402
+from app.protect_client import (  # noqa: E402
+    UniFiProtectClient,
+    _extract_uploaded_ringtone_id,
+    sanitize_for_diagnostics,
+)
+from app.scheduler import (  # noqa: E402
+    PresetScheduler,
+    schedule_matches_now,
+    validate_schedule_date,
+    validate_schedule_time,
+)
 
 
 def make_test_wav(path: Path, duration_sec: float = 2.0, freq: float = 440.0) -> None:
@@ -58,7 +73,11 @@ class TestUniFiChimeStudio(unittest.TestCase):
     def tearDown(self) -> None:
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def test_universal_settings_and_secret_masking(self) -> None:
+    def test_app_version_loaded_from_config_yaml(self) -> None:
+        cfg_text = (APP_ROOT / "config.yaml").read_text(encoding="utf-8")
+        self.assertIn(f'version: "{APP_VERSION}"', cfg_text)
+
+    def test_universal_settings_secret_masking_and_file_permissions(self) -> None:
         pub = self.store.update_settings(
             {
                 "protect_host": "192.168.1.1/",
@@ -72,6 +91,11 @@ class TestUniFiChimeStudio(unittest.TestCase):
         self.assertTrue(pub["has_password"])
         self.assertNotIn("api_key", pub)
         self.assertNotIn("password", pub)
+
+        # settings.json must be restricted to owner read/write (0o600) on POSIX
+        if os.name == "posix":
+            mode = stat.S_IMODE(self.store.settings_file.stat().st_mode)
+            self.assertEqual(mode, 0o600)
 
         # Updating another setting preserves stored secrets
         pub2 = self.store.update_settings({"verify_ssl": True, "api_key": ""})
@@ -117,7 +141,24 @@ class TestUniFiChimeStudio(unittest.TestCase):
         self.assertTrue(schedule_matches_now(quiet, datetime(2026, 12, 25, 6, 30)))
         self.assertFalse(schedule_matches_now(quiet, datetime(2026, 12, 25, 12, 0)))
 
-    def test_scheduler_priority_and_preset_application(self) -> None:
+    def test_schedule_date_and_time_validation(self) -> None:
+        self.assertEqual(validate_schedule_date("12-1", recurring=True), "12-01")
+        self.assertEqual(validate_schedule_date("02-29", recurring=True), "02-29")
+        self.assertEqual(validate_schedule_date("2026-12-24", recurring=False), "2026-12-24")
+        self.assertEqual(validate_schedule_time("7:5"), "07:05")
+        self.assertEqual(validate_schedule_time("22:00"), "22:00")
+
+        for bad_date in ("13-01", "02-30", "04-31", "00-10", "not-a-date"):
+            with self.assertRaises(ValueError):
+                validate_schedule_date(bad_date, recurring=True)
+        with self.assertRaises(ValueError):
+            validate_schedule_date("12-24", recurring=False)
+
+        for bad_time in ("24:00", "12:60", "-1:00", "abc"):
+            with self.assertRaises(ValueError):
+                validate_schedule_time(bad_time)
+
+    def test_scheduler_priority_preset_application_and_delete_cleanup(self) -> None:
         p_std = self.store.upsert_preset(
             {
                 "name": "Standard",
@@ -159,10 +200,18 @@ class TestUniFiChimeStudio(unittest.TestCase):
         self.assertIsNone(sc2)
         self.assertEqual(pr2["id"], p_std["id"])
 
-        res = asyncio.run(sched.apply_preset(p_xmas["id"], reason="test"))
+        res = asyncio.run(sched.apply_preset(p_xmas["id"], reason="GUI"))
         self.assertTrue(res["success"])
         protect.set_chime_ring_setting.assert_awaited_once()
         protect.set_doorbell_tone.assert_awaited_once()
+
+        # Deleting the active preset cleans up active state, manual_override, and referencing schedules
+        self.assertTrue(self.store.delete_preset(p_xmas["id"]))
+        status = self.store.get_active_status()
+        self.assertIsNone(status["active_preset_id"])
+        self.assertIsNone(status["active_schedule_id"])
+        self.assertFalse(status["manual_override"])
+        self.assertEqual(len(self.store.list_schedules()), 0)
 
     def test_manual_override_stays_active_until_next_schedule_transition(self) -> None:
         self.store.update_settings({"protect_host": "https://192.168.1.1", "scheduler_enabled": True})
@@ -210,36 +259,43 @@ class TestUniFiChimeStudio(unittest.TestCase):
         jan1 = datetime(2027, 1, 1, 12, 0)
         # 1. Initial tick applies Standard
         asyncio.run(sched.evaluate_once(force=False, now=jan1))
-        self.assertEqual(self.store.get_state()["active_preset_id"], p_std["id"])
-        self.assertFalse(self.store.get_state()["manual_override"])
+        self.assertEqual(self.store.get_active_status()["active_preset_id"], p_std["id"])
+        self.assertFalse(self.store.get_active_status()["manual_override"])
 
         # 2. User manually activates Test preset via GUI
         asyncio.run(sched.apply_preset(p_test["id"], reason="GUI", now=jan1))
-        self.assertEqual(self.store.get_state()["active_preset_id"], p_test["id"])
-        self.assertTrue(self.store.get_state()["manual_override"])
+        self.assertEqual(self.store.get_active_status()["active_preset_id"], p_test["id"])
+        self.assertTrue(self.store.get_active_status()["manual_override"])
 
         # 3. Subsequent 60s tick in the SAME window MUST NOT revert Test back to Standard
         tick_res = asyncio.run(sched.evaluate_once(force=False, now=datetime(2027, 1, 1, 12, 1)))
         self.assertTrue(tick_res.get("unchanged"))
         self.assertTrue(tick_res.get("manual_override"))
-        self.assertEqual(self.store.get_state()["active_preset_id"], p_test["id"])
+        self.assertEqual(self.store.get_active_status()["active_preset_id"], p_test["id"])
 
         # 4. Real transition on Dec 1 automatically switches to Weihnachten and clears manual override
         asyncio.run(sched.evaluate_once(force=False, now=datetime(2027, 12, 1, 0, 1)))
-        self.assertEqual(self.store.get_state()["active_preset_id"], p_xmas["id"])
-        self.assertFalse(self.store.get_state()["manual_override"])
+        self.assertEqual(self.store.get_active_status()["active_preset_id"], p_xmas["id"])
+        self.assertFalse(self.store.get_active_status()["manual_override"])
 
         # 5. Real transition on Dec 27 automatically returns to Standard
         asyncio.run(sched.evaluate_once(force=False, now=datetime(2027, 12, 27, 0, 1)))
-        self.assertEqual(self.store.get_state()["active_preset_id"], p_std["id"])
+        self.assertEqual(self.store.get_active_status()["active_preset_id"], p_std["id"])
 
     def test_protect_diagnostics_redaction_and_doorbell_detection(self) -> None:
         client = UniFiProtectClient(self.store)
         raw_g6 = {
             "id": "cam123",
             "type": "UVC G6 Entry",
+            "firmwareVersion": "5.6.31",
             "mac": "AA:BB:CC:DD:EE:FF",
+            "nvrMac": "11:22:33:44:55:66",
+            "apMac": "22:33:44:55:66:77",
+            "bssid": "33:44:55:66:77:88",
             "host": "192.168.1.50",
+            "connectionHost": "192.168.1.1",
+            "someUnknownNetworkField": "10.0.0.15",
+            "uplinkDevice": {"uri": "https://192.168.1.1/api"},
             "speakerSettings": {"ringVolume": 30, "ringtoneId": "rt_abc123"},
             "rtspsStreams": "secret-stream-key",
         }
@@ -248,11 +304,57 @@ class TestUniFiChimeStudio(unittest.TestCase):
         self.assertEqual(detected["field_path"], "speakerSettings.ringtoneId")
         self.assertEqual(detected["current_ringtone_id"], "rt_abc123")
 
+        # G4 Doorbell Pro where ringtoneId exists as explicit null
+        raw_g4_null = {
+            "id": "cam_g4",
+            "type": "UVC G4 Doorbell Pro",
+            "speakerSettings": {"ringVolume": 60, "ringtoneId": None},
+        }
+        detected_g4 = client._detect_doorbell_tone_info(raw_g4_null)
+        self.assertTrue(detected_g4["supported"])
+        self.assertEqual(detected_g4["field_path"], "speakerSettings.ringtoneId")
+        self.assertIsNone(detected_g4["current_ringtone_id"])
+
         sanitized = sanitize_for_diagnostics(raw_g6)
         self.assertEqual(sanitized["mac"], "**REDACTED**")
+        self.assertEqual(sanitized["nvrMac"], "**REDACTED**")
+        self.assertEqual(sanitized["apMac"], "**REDACTED**")
+        self.assertEqual(sanitized["bssid"], "**REDACTED**")
         self.assertEqual(sanitized["host"], "**REDACTED**")
+        self.assertEqual(sanitized["connectionHost"], "**REDACTED**")
+        self.assertEqual(sanitized["someUnknownNetworkField"], "**REDACTED**")
+        self.assertEqual(sanitized["uplinkDevice"]["uri"], "**REDACTED**")
         self.assertEqual(sanitized["rtspsStreams"], "**REDACTED**")
+        self.assertEqual(sanitized["firmwareVersion"], "5.6.31")
         self.assertEqual(sanitized["speakerSettings"]["ringtoneId"], "rt_abc123")
+
+    def test_uploaded_ringtone_id_extraction_and_session_reset(self) -> None:
+        # Protect 7.x returns a list containing both .ogg and .mp3 entries
+        list_resp = [
+            {
+                "id": "abc-123.ogg",
+                "name": "abc-123.ogg",
+                "metadata": {"supportedBy": ["doorbell"]},
+            },
+            {
+                "id": "abc-123.mp3",
+                "name": "abc-123.mp3",
+                "metadata": {"supportedBy": ["chime", "speaker"]},
+            },
+        ]
+        self.assertEqual(_extract_uploaded_ringtone_id(list_resp), "abc-123.mp3")
+        self.assertEqual(_extract_uploaded_ringtone_id({"id": "dict-rt-1"}), "dict-rt-1")
+        self.assertIsNone(_extract_uploaded_ringtone_id([]))
+
+        client = UniFiProtectClient(self.store)
+        client._csrf_token = "csrf-old"
+        client._logged_in_host = "https://192.168.1.1"
+        client._logged_in_user = "chime"
+        client._logged_in_pw_hash = "hash"
+        asyncio.run(client.reset_session())
+        self.assertEqual(client._csrf_token, "")
+        self.assertEqual(client._logged_in_host, "")
+        self.assertEqual(client._logged_in_pw_hash, "")
 
     def test_dual_id_files_ringtones_resolution_for_chime_and_g6_entry(self) -> None:
         client = UniFiProtectClient(self.store)
@@ -296,7 +398,6 @@ class TestUniFiChimeStudio(unittest.TestCase):
         self.assertEqual(len(ringtones), 2)
         self.store.update_protect_cache([], [], ringtones)
 
-        # Resolving from ANY ID (chime ID, doorbell ID, bootstrap ID, or name) gives exact target ID
         self.assertEqual(
             client.resolve_ringtone_id("6b146d4b003e8c03e407c9e0", "chime"),
             "7a4bfa60-f0e6-11b1-29e7-590471b6512b.mp3",
@@ -309,14 +410,9 @@ class TestUniFiChimeStudio(unittest.TestCase):
             client.resolve_ringtone_id("7a4bfa60-f0e6-11b1-29e7-590471b6512b.mp3", "doorbell"),
             "7a4bfa60-f0e6-11b1-29e7-590471b6512b.ogg",
         )
-        self.assertEqual(
-            client.resolve_ringtone_id("Default", "chime"),
-            "6a76d60801216103e40003ef",
-        )
-        self.assertEqual(
-            client.resolve_ringtone_id("Default", "doorbell"),
-            "6a76d608012d6103e40003f0",
-        )
+        self.assertEqual(client.resolve_ringtone_id("Default", "chime"), "6a76d60801216103e40003ef")
+        self.assertEqual(client.resolve_ringtone_id("Default", "doorbell"), "6a76d608012d6103e40003f0")
+        self.assertEqual(client.resolve_ringtone_name("6a76d60801216103e40003ef"), "Default")
 
     def test_url_ssrf_guard_and_name_sanitization(self) -> None:
         self.assertEqual(sanitize_protect_name("123 jingle bells!@#"), "Tone 123 jingle bells")
@@ -345,6 +441,35 @@ class TestUniFiChimeStudio(unittest.TestCase):
         logs_pos = html_src.index('id="logs-list"')
         self.assertTrue(settings_start < logs_pos < guide_start)
         self.assertLess(sched_start, settings_start)
+
+    def test_mqtt_retires_removed_discovery_topics_if_paho_available(self) -> None:
+        try:
+            from app.mqtt_bridge import MqttBridge
+        except ModuleNotFoundError:
+            self.skipTest("paho-mqtt not installed on bare host")
+
+        published: list[tuple[str, str, bool]] = []
+
+        class FakeMqttClient:
+            def publish(self, topic: str, payload: str, retain: bool = False) -> None:
+                published.append((topic, payload, retain))
+
+        protect = UniFiProtectClient(self.store)
+        sched = PresetScheduler(self.store, protect)
+        bridge = MqttBridge(self.store, protect, sched)
+        bridge._client = FakeMqttClient()
+        bridge._connected = True
+
+        p = self.store.upsert_preset({"name": "Weihnachten", "is_default": False, "chimes": [], "doorbells": []})
+        asyncio.run(bridge.publish_discovery_and_state())
+        preset_topic = "homeassistant/select/unifi_chime_studio/active_preset/config"
+        self.assertTrue(any(t == preset_topic and body != "" for t, body, _ in published))
+
+        # Deleting the last preset must retire the active_preset discovery topic with empty payload
+        published.clear()
+        self.store.delete_preset(p["id"])
+        asyncio.run(bridge.publish_discovery_and_state())
+        self.assertTrue(any(t == preset_topic and body == "" and retain for t, body, retain in published))
 
     def test_audio_upload_and_ffmpeg_trim_if_available(self) -> None:
         if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
@@ -375,6 +500,7 @@ class TestUniFiChimeStudio(unittest.TestCase):
             self.skipTest("FastAPI/httpx not installed on bare host")
         try:
             from fastapi.testclient import TestClient
+
             from app.main import create_app
         except ModuleNotFoundError:
             self.skipTest("FastAPI not installed on bare host")
@@ -384,6 +510,7 @@ class TestUniFiChimeStudio(unittest.TestCase):
             r_health = client.get("/api/health")
             self.assertEqual(r_health.status_code, 200)
             self.assertEqual(r_health.json()["status"], "ok")
+            self.assertEqual(r_health.json()["version"], APP_VERSION)
 
             r_index = client.get("/")
             self.assertEqual(r_index.status_code, 200)
@@ -416,6 +543,30 @@ class TestUniFiChimeStudio(unittest.TestCase):
                 },
             )
             self.assertEqual(r_sched.status_code, 200)
+
+            # Invalid date must fail validation (HTTP 422)
+            r_bad_date = client.post(
+                "/api/schedules",
+                json={
+                    "name": "Ungültig",
+                    "preset_id": pid,
+                    "recurring": True,
+                    "start_date": "13-45",
+                    "end_date": "12-26",
+                },
+            )
+            self.assertEqual(r_bad_date.status_code, 422)
+
+            # Schedule referencing unknown preset must return HTTP 404
+            r_bad_preset = client.post(
+                "/api/schedules",
+                json={
+                    "name": "Fehlend",
+                    "preset_id": "does-not-exist",
+                    "recurring": True,
+                },
+            )
+            self.assertEqual(r_bad_preset.status_code, 404)
 
 
 if __name__ == "__main__":
