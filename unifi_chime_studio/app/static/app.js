@@ -143,18 +143,26 @@ function renderAll() {
   renderLogs(ov.logs || []);
 }
 
-function ringtoneOptionsHtml(ringtones, selectedId) {
+function ringtoneMatchesId(rt, targetId) {
+  if (!targetId) return false;
+  if (rt.id === targetId || rt.chime_ringtone_id === targetId || rt.doorbell_ringtone_id === targetId) return true;
+  return Array.isArray(rt.all_ids) && rt.all_ids.includes(targetId);
+}
+
+function ringtoneOptionsHtml(ringtones, selectedId, target = "chime") {
   if (!ringtones.length) {
     return `<option value="${esc(selectedId || "")}">${esc(selectedId || "Keine Protect-Töne geladen")}</option>`;
   }
-  const hasSelected = ringtones.some((r) => r.id === selectedId);
+  const hasSelected = ringtones.some((r) => ringtoneMatchesId(r, selectedId));
   let html = "";
   if (selectedId && !hasSelected) {
     html += `<option value="${esc(selectedId)}" selected>Aktuell (${esc(selectedId.slice(0, 10))}…)</option>`;
   }
   for (const rt of ringtones) {
+    const val = target === "doorbell" ? (rt.doorbell_ringtone_id || rt.id) : (rt.chime_ringtone_id || rt.id);
     const label = `${rt.name}${rt.is_default ? " (Standard)" : ""}`;
-    html += `<option value="${esc(rt.id)}" ${rt.id === selectedId ? "selected" : ""}>${esc(label)}</option>`;
+    const isSel = ringtoneMatchesId(rt, selectedId);
+    html += `<option value="${esc(val)}" ${isSel ? "selected" : ""}>${esc(label)}</option>`;
   }
   return html;
 }
@@ -240,13 +248,19 @@ function renderDevices(chimes, doorbells, ringtones, ov) {
                 <span>Klingelton an der Türklingel (UniFi Protect)</span>
                 <select class="db-tone-select">
                   <option value="">— Ton unverändert lassen —</option>
-                  ${ringtoneOptionsHtml(ringtones, tc.current_ringtone_id || "")}
+                  ${ringtoneOptionsHtml(ringtones, tc.current_ringtone_id || "", "doorbell")}
                 </select>
               </label>
-              <label class="field">
-                <span>Klingel-Lautstärke außen: <strong class="db-vol-val">${vol}%</strong></span>
-                <input type="range" class="db-vol-range" min="0" max="100" value="${vol}" />
-              </label>
+              <div class="row-2">
+                <label class="field">
+                  <span>Klingel-Lautstärke außen: <strong class="db-vol-val">${vol}%</strong></span>
+                  <input type="range" class="db-vol-range" min="0" max="100" value="${vol}" />
+                </label>
+                <label class="field">
+                  <span>Wiederholungen</span>
+                  <input type="number" class="db-repeat-input" min="1" max="10" value="${db.repeat_times ?? 1}" />
+                </label>
+              </div>
               <div class="btn-row">
                 <button class="btn btn-primary btn-sm btn-apply-doorbell" data-camera-id="${esc(db.id)}">✓ Direkt in Protect setzen</button>
               </div>
@@ -264,14 +278,18 @@ function renderDevices(chimes, doorbells, ringtones, ov) {
     rtList.innerHTML = `<span class="muted small">Noch keine Töne aus UniFi Protect geladen.</span>`;
   } else {
     rtList.innerHTML = ringtones
-      .map(
-        (rt) => `
-        <span class="chip" title="ID: ${esc(rt.id)}">
+      .map((rt) => {
+        const badges = [];
+        if (rt.chime_ringtone_id) badges.push("Chime");
+        if (rt.doorbell_ringtone_id) badges.push("Türklingel");
+        const scope = badges.length ? badges.join(" + ") : rt.id.slice(0, 8);
+        return `
+        <span class="chip" title="Chime-ID: ${esc(rt.chime_ringtone_id || "-")} | Klingel-ID: ${esc(rt.doorbell_ringtone_id || "-")}">
           ${rt.is_default ? "🔔" : "🎵"} <strong>${esc(rt.name)}</strong>
-          <span class="muted small">${esc(rt.id.slice(0, 8))}</span>
+          <span class="muted small">${esc(scope)}</span>
         </span>
-      `
-      )
+      `;
+      })
       .join("");
   }
 }
@@ -592,13 +610,19 @@ function openPresetModal(preset = null) {
               <span>Türklingel-Ton außen (optional)</span>
               <select class="pr-db-tone">
                 <option value="">— Nicht ändern —</option>
-                ${ringtoneOptionsHtml(ringtones, existing.ringtone_id || "")}
+                ${ringtoneOptionsHtml(ringtones, existing.ringtone_id || "", "doorbell")}
               </select>
             </label>
-            <label class="field">
-              <span>Lautstärke außen (0–100, leer = unverändert)</span>
-              <input type="number" class="pr-db-vol" min="0" max="100" value="${existing.ring_volume ?? ""}" placeholder="z. B. 30" />
-            </label>
+            <div class="row-2">
+              <label class="field">
+                <span>Lautstärke außen (0–100, leer = unverändert)</span>
+                <input type="number" class="pr-db-vol" min="0" max="100" value="${existing.ring_volume ?? ""}" placeholder="z. B. 30" />
+              </label>
+              <label class="field">
+                <span>Wiederholungen (leer = unverändert)</span>
+                <input type="number" class="pr-db-rep" min="1" max="10" value="${existing.repeat_times ?? ""}" placeholder="z. B. 1" />
+              </label>
+            </div>
           </div>
         </div>
       `;
@@ -964,11 +988,12 @@ document.addEventListener("DOMContentLoaded", () => {
         const camId = t.dataset.cameraId;
         const ringtoneId = card.querySelector(".db-tone-select").value || null;
         const ringVolume = Number(card.querySelector(".db-vol-range").value);
+        const repeatTimes = Number(card.querySelector(".db-repeat-input").value) || 1;
         t.disabled = true;
         await apiFetch(`api/protect/doorbells/${camId}/tone`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ringtone_id: ringtoneId, ring_volume: ringVolume }),
+          body: JSON.stringify({ ringtone_id: ringtoneId, ring_volume: ringVolume, repeat_times: repeatTimes }),
         });
         toast("Türklingel direkt in UniFi Protect aktualisiert!", "success");
         await loadOverview();
@@ -1140,12 +1165,15 @@ document.addEventListener("DOMContentLoaded", () => {
     $$("[data-pr-doorbell]").forEach((el) => {
       const tone = el.querySelector(".pr-db-tone").value || null;
       const volStr = el.querySelector(".pr-db-vol").value;
+      const repStr = el.querySelector(".pr-db-rep").value;
       const ring_volume = volStr === "" ? null : Number(volStr);
-      if (tone || ring_volume !== null) {
+      const repeat_times = repStr === "" ? null : Number(repStr);
+      if (tone || ring_volume !== null || repeat_times !== null) {
         doorbells.push({
           camera_id: el.dataset.prDoorbell,
           ringtone_id: tone,
           ring_volume,
+          repeat_times,
         });
       }
     });

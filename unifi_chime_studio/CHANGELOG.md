@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.0
+- Exakte Dual-ID-Unterstützung über `/proxy/protect/api/files/ringtones` für UniFi Protect 6.x/7.x:
+  - Ordnet jedem Klingelton automatisch die jeweilige Chime-ID (`.mp3`, `supportedBy: ["chime", "speaker"]`) und Türklingel-/G6-Entry-ID (`.ogg`, `supportedBy: ["doorbell"]`) zu.
+  - Zeigt sowohl beim Smart PoE Chime als auch bei der G6 Entry sofort den aktuell aktiven Klingelton im Dropdown und in Home Assistant MQTT Discovery an.
+- Zusätzliche Unterstützung für `repeatTimes` direkt an der G6 Entry (`speakerSettings.repeatTimes`) in Geräte-Karten und Presets.
+
 ## 1.0.0
 - Initiales Release von **UniFi Chime Studio** als universelle Home Assistant App (Ingress + MQTT Discovery).
 - Offizielle UniFi Protect Integration API (`X-API-Key`) für Smart Chimes (`ringSettings`, `ringtoneId`, Lautstärke, Wiederholungen).

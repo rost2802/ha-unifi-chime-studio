@@ -297,9 +297,20 @@ class UniFiProtectClient:
                     return sub
         return None
 
-    def _extract_ringtones(self, bootstrap: dict[str, Any], chimes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Extract all known built-in & custom ringtones from Protect bootstrap + chime references."""
-        raw_list: list[dict[str, Any]] = []
+    def _extract_ringtones(
+        self,
+        bootstrap: dict[str, Any],
+        chimes: list[dict[str, Any]],
+        file_ringtones: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Extract all built-in & custom ringtones, unifying Chime (.mp3) and Doorbell (.ogg) IDs.
+
+        UniFi Protect 6.x/7.x stores separate file IDs per ringtone under `/api/files/ringtones`:
+        - `supportedBy: ["chime", "speaker"]` (.mp3) -> used by Smart Chimes (`ringSettings[].ringtoneId`)
+        - `supportedBy: ["doorbell"]` (.ogg)         -> used by Doorbells like G6 Entry (`speakerSettings.ringtoneId`)
+        While `bootstrap["ringtones"]` stores logical wrapper IDs.
+        """
+        raw_boot_list: list[dict[str, Any]] = []
         for candidate in (
             bootstrap.get("ringtones"),
             (bootstrap.get("nvr") or {}).get("ringtones"),
@@ -307,11 +318,116 @@ class UniFiProtectClient:
             (bootstrap.get("nvr") or {}).get("audioFiles"),
         ):
             if isinstance(candidate, list) and candidate:
-                raw_list = candidate
+                raw_boot_list = candidate
                 break
 
+        boot_by_name: dict[str, dict[str, Any]] = {}
+        for item in raw_boot_list:
+            if isinstance(item, dict) and item.get("name"):
+                boot_by_name[str(item["name"]).strip().lower()] = item
+
+        # Primary source: `/proxy/protect/api/files/ringtones` (has exact chime + doorbell IDs)
+        if file_ringtones:
+            grouped: dict[str, dict[str, Any]] = {}
+            for item in file_ringtones:
+                if not isinstance(item, dict):
+                    continue
+                fid = str(item.get("id") or "")
+                if not fid:
+                    continue
+                orig_name = str(item.get("originalName") or Path(str(item.get("name") or fid)).stem).strip()
+                key = orig_name.lower()
+                meta = item.get("metadata") or {}
+                supported = [str(s).lower() for s in (meta.get("supportedBy") or [])]
+                fname = str(item.get("name") or "").lower()
+
+                rec = grouped.setdefault(
+                    key,
+                    {
+                        "id": "",
+                        "name": orig_name,
+                        "chime_ringtone_id": None,
+                        "doorbell_ringtone_id": None,
+                        "bootstrap_ringtone_id": None,
+                        "all_ids": [],
+                        "supported_by": [],
+                        "is_default": False,
+                        "is_custom": True,
+                        "size": None,
+                        "duration_ms": None,
+                        "nvr_type": "files_ringtone",
+                    },
+                )
+
+                if fid not in rec["all_ids"]:
+                    rec["all_ids"].append(fid)
+                for s in supported:
+                    if s not in rec["supported_by"]:
+                        rec["supported_by"].append(s)
+
+                if meta.get("isDefault"):
+                    rec["is_default"] = True
+                    rec["is_custom"] = False
+
+                is_chime = "chime" in supported or (not supported and fname.endswith(".mp3"))
+                is_doorbell = "doorbell" in supported or (not supported and fname.endswith(".ogg"))
+
+                if is_chime:
+                    rec["chime_ringtone_id"] = fid
+                    if item.get("size"):
+                        rec["size"] = item.get("size")
+                if is_doorbell:
+                    rec["doorbell_ringtone_id"] = fid
+                    if rec["size"] is None and item.get("size"):
+                        rec["size"] = item.get("size")
+
+            # Attach matching bootstrap wrapper IDs and finalize canonical IDs
+            result_map: dict[str, dict[str, Any]] = {}
+            for key, rec in grouped.items():
+                boot_match = boot_by_name.get(key)
+                if boot_match and boot_match.get("id"):
+                    bid = str(boot_match["id"])
+                    rec["bootstrap_ringtone_id"] = bid
+                    if bid not in rec["all_ids"]:
+                        rec["all_ids"].append(bid)
+                    if boot_match.get("isDefault"):
+                        rec["is_default"] = True
+                        rec["is_custom"] = False
+
+                rec["id"] = rec["chime_ringtone_id"] or rec["doorbell_ringtone_id"] or rec["bootstrap_ringtone_id"] or ""
+                if rec["id"]:
+                    result_map[rec["id"]] = rec
+
+            # Ensure any ringtoneId referenced by active chimes is present
+            known_ids = {rid for r in result_map.values() for rid in r["all_ids"]}
+            for chime in chimes:
+                for rs in chime.get("ringSettings") or []:
+                    rid = rs.get("ringtoneId")
+                    if rid and rid not in known_ids:
+                        result_map[rid] = {
+                            "id": rid,
+                            "name": f"Protect Ton ({rid[:8]}…)" if rid != "default" else "Standard (default)",
+                            "chime_ringtone_id": rid,
+                            "doorbell_ringtone_id": rid,
+                            "bootstrap_ringtone_id": None,
+                            "all_ids": [rid],
+                            "supported_by": ["chime"],
+                            "is_default": rid == "default",
+                            "is_custom": rid != "default",
+                            "size": None,
+                            "duration_ms": None,
+                            "nvr_type": "referenced",
+                        }
+                        known_ids.add(rid)
+
+            return sorted(
+                result_map.values(),
+                key=lambda r: (0 if r.get("is_default") else 1, str(r.get("name", "")).lower()),
+            )
+
+        # Fallback when `/api/files/ringtones` is unavailable (older Protect or Integration-API-only mode)
         ringtones: dict[str, dict[str, Any]] = {}
-        for item in raw_list:
+        for item in raw_boot_list:
             if not isinstance(item, dict):
                 continue
             rid = str(item.get("id") or item.get("ringtoneId") or "")
@@ -320,6 +436,11 @@ class UniFiProtectClient:
             ringtones[rid] = {
                 "id": rid,
                 "name": item.get("name") or item.get("originalName") or rid,
+                "chime_ringtone_id": rid,
+                "doorbell_ringtone_id": rid,
+                "bootstrap_ringtone_id": rid,
+                "all_ids": [rid],
+                "supported_by": ["chime", "doorbell"],
                 "is_default": bool(item.get("isDefault", False)),
                 "is_custom": not bool(item.get("isDefault", False)),
                 "size": item.get("size"),
@@ -327,7 +448,6 @@ class UniFiProtectClient:
                 "nvr_type": item.get("type") or item.get("modelKey") or "ringtone",
             }
 
-        # Ensure any ringtoneId referenced by active chimes is always visible even without local bootstrap
         for chime in chimes:
             for rs in chime.get("ringSettings") or []:
                 rid = rs.get("ringtoneId")
@@ -335,6 +455,11 @@ class UniFiProtectClient:
                     ringtones[rid] = {
                         "id": rid,
                         "name": f"Protect Ton ({rid[:8]}…)" if rid != "default" else "Standard (default)",
+                        "chime_ringtone_id": rid,
+                        "doorbell_ringtone_id": rid,
+                        "bootstrap_ringtone_id": None,
+                        "all_ids": [rid],
+                        "supported_by": ["chime"],
                         "is_default": rid == "default",
                         "is_custom": rid != "default",
                         "size": None,
@@ -346,6 +471,28 @@ class UniFiProtectClient:
             ringtones.values(),
             key=lambda r: (0 if r.get("is_default") else 1, str(r.get("name", "")).lower()),
         )
+
+    def resolve_ringtone_id(self, ringtone_ref: str, target: str = "chime") -> str:
+        """Resolve any tone identifier (chime ID, doorbell ID, bootstrap ID, or name) to the target device's exact ID."""
+        if not ringtone_ref:
+            return ringtone_ref
+        cached = self.store.get_state().get("ringtone_cache") or []
+        ref_lower = ringtone_ref.strip().lower()
+        for rt in cached:
+            all_ids = [str(x) for x in (rt.get("all_ids") or [])]
+            if (
+                ringtone_ref == rt.get("id")
+                or ringtone_ref == rt.get("chime_ringtone_id")
+                or ringtone_ref == rt.get("doorbell_ringtone_id")
+                or ringtone_ref in all_ids
+                or ref_lower == str(rt.get("name") or "").strip().lower()
+            ):
+                if target == "doorbell" and rt.get("doorbell_ringtone_id"):
+                    return str(rt["doorbell_ringtone_id"])
+                if target == "chime" and rt.get("chime_ringtone_id"):
+                    return str(rt["chime_ringtone_id"])
+                return str(rt.get("id") or ringtone_ref)
+        return ringtone_ref
 
     async def discover(self) -> dict[str, Any]:
         """Discover all Chimes, Doorbells (including G6 Entry), and Ringtones from UniFi Protect."""
@@ -452,14 +599,26 @@ class UniFiProtectClient:
                     "has_speaker": bool((bc.get("featureFlags") or {}).get("hasSpeaker", True)),
                     "ring_volume": speaker_settings.get("ringVolume"),
                     "speaker_volume": speaker_settings.get("speakerVolume"),
+                    "repeat_times": speaker_settings.get("repeatTimes", 1),
                     "tone_control": tone_info,
                 }
             )
 
-        ringtones = self._extract_ringtones(bootstrap, chimes)
+        file_ringtones: list[dict[str, Any]] = []
+        if has_local:
+            try:
+                r_frt = await self.local_request("GET", "/proxy/protect/api/files/ringtones")
+                if r_frt.status_code < 400:
+                    frt_json = r_frt.json()
+                    if isinstance(frt_json, list):
+                        file_ringtones = frt_json
+            except Exception:
+                pass
 
-        # Also probe separate /api/ringtones endpoint if bootstrap had none
-        if has_local and not any(r.get("nvr_type") != "referenced" for r in ringtones):
+        ringtones = self._extract_ringtones(bootstrap, chimes, file_ringtones=file_ringtones)
+
+        # Also probe separate /api/ringtones endpoint if neither files/ringtones nor bootstrap had entries
+        if has_local and not file_ringtones and not any(r.get("nvr_type") != "referenced" for r in ringtones):
             try:
                 r_rt = await self.local_request("GET", "/proxy/protect/api/ringtones")
                 if r_rt.status_code < 400:
@@ -502,6 +661,7 @@ class UniFiProtectClient:
         """Update Smart Chime ringtoneId, volume & repeatTimes directly in UniFi Protect."""
         cfg = self._cfg()
         use_integration = bool(cfg.get("api_key"))
+        resolved_ringtone_id = self.resolve_ringtone_id(ringtone_id, target="chime")
 
         # First fetch current chime state so we preserve all other paired doorbells/fields
         current_chime: dict[str, Any] = {}
@@ -531,7 +691,7 @@ class UniFiProtectClient:
         updated = False
         for entry in ring_settings:
             if entry.get("cameraId") == target_cam:
-                entry["ringtoneId"] = ringtone_id
+                entry["ringtoneId"] = resolved_ringtone_id
                 if volume is not None:
                     entry["volume"] = max(0, min(100, int(volume)))
                 if repeat_times is not None:
@@ -543,7 +703,7 @@ class UniFiProtectClient:
             ring_settings.append(
                 {
                     "cameraId": target_cam,
-                    "ringtoneId": ringtone_id,
+                    "ringtoneId": resolved_ringtone_id,
                     "volume": max(0, min(100, int(volume if volume is not None else 80))),
                     "repeatTimes": max(1, min(10, int(repeat_times if repeat_times is not None else 1))),
                 }
@@ -598,7 +758,7 @@ class UniFiProtectClient:
         """Trigger a test playback on the Smart Chime."""
         payload: dict[str, Any] = {"repeatTimes": max(1, min(5, int(repeat_times)))}
         if ringtone_id:
-            payload["ringtoneId"] = ringtone_id
+            payload["ringtoneId"] = self.resolve_ringtone_id(ringtone_id, target="chime")
         if volume is not None:
             payload["volume"] = max(0, min(100, int(volume)))
 
@@ -625,9 +785,10 @@ class UniFiProtectClient:
         camera_id: str,
         ringtone_id: str | None = None,
         ring_volume: int | None = None,
+        repeat_times: int | None = None,
         field_path_override: str | None = None,
     ) -> dict[str, Any]:
-        """Update native doorbell/G6 Entry ringtone & ringVolume directly in UniFi Protect."""
+        """Update native doorbell/G6 Entry ringtone, ringVolume & repeatTimes directly in UniFi Protect."""
         cfg = self._cfg()
         if not (cfg.get("username") and cfg.get("password")):
             raise ValueError(
@@ -641,13 +802,18 @@ class UniFiProtectClient:
         raw_cam = r_cam.json()
 
         payload: dict[str, Any] = {}
-        if ring_volume is not None:
+        if ring_volume is not None or repeat_times is not None:
             speaker = copy.deepcopy(raw_cam.get("speakerSettings") or {})
-            speaker["ringVolume"] = max(0, min(100, int(ring_volume)))
+            if ring_volume is not None:
+                speaker["ringVolume"] = max(0, min(100, int(ring_volume)))
+            if repeat_times is not None:
+                speaker["repeatTimes"] = max(1, min(10, int(repeat_times)))
             payload["speakerSettings"] = speaker
 
         used_field_path: str | None = None
+        resolved_ringtone_id: str | None = None
         if ringtone_id:
+            resolved_ringtone_id = self.resolve_ringtone_id(ringtone_id, target="doorbell")
             tone_info = self._detect_doorbell_tone_info(raw_cam)
             field_path = (
                 (field_path_override or "").strip()
@@ -664,10 +830,10 @@ class UniFiProtectClient:
 
             if field_path == "ringSettings[0].ringtoneId":
                 rs = copy.deepcopy(raw_cam.get("ringSettings") or [{}])
-                rs[0]["ringtoneId"] = ringtone_id
+                rs[0]["ringtoneId"] = resolved_ringtone_id
                 payload["ringSettings"] = rs
             else:
-                patch_piece = build_nested_patch(field_path, ringtone_id)
+                patch_piece = build_nested_patch(field_path, resolved_ringtone_id)
                 for k, v in patch_piece.items():
                     if k in payload and isinstance(payload[k], dict) and isinstance(v, dict):
                         payload[k].update(v)
@@ -693,9 +859,14 @@ class UniFiProtectClient:
 
         self.store.add_log(
             "info",
-            f"G6 Entry / Türklingel aktualisiert (Kamera {camera_id[:6]}, Feld {used_field_path or 'ringVolume'})",
+            f"G6 Entry / Türklingel aktualisiert (Kamera {camera_id[:6]}, Ton {resolved_ringtone_id or 'unverändert'})",
         )
-        return {"success": True, "field_path": used_field_path, "data": resp.json()}
+        return {
+            "success": True,
+            "field_path": used_field_path,
+            "ringtone_id": resolved_ringtone_id,
+            "data": resp.json(),
+        }
 
     # --- Upload MP3 Ringtone Directly to UniFi Protect ---
 

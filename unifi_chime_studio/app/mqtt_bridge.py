@@ -177,7 +177,7 @@ class MqttBridge:
         ringtones = state.get("ringtone_cache") or []
         presets = state.get("presets") or []
 
-        # Build clean unique option labels for ringtones & presets
+        # Build clean unique option labels for ringtones & presets (map ALL dual IDs -> label)
         self._ringtone_name_to_id = {}
         self._ringtone_id_to_name = {}
         rt_options: list[str] = []
@@ -187,6 +187,14 @@ class MqttBridge:
                 label = f"{label} ({str(rt['id'])[:6]})"
             self._ringtone_name_to_id[label] = rt["id"]
             self._ringtone_id_to_name[rt["id"]] = label
+            for alias_id in (
+                rt.get("chime_ringtone_id"),
+                rt.get("doorbell_ringtone_id"),
+                rt.get("bootstrap_ringtone_id"),
+                *(rt.get("all_ids") or []),
+            ):
+                if alias_id:
+                    self._ringtone_id_to_name[str(alias_id)] = label
             rt_options.append(label)
 
         self._preset_name_to_id = {}
@@ -205,7 +213,7 @@ class MqttBridge:
             "name": "UniFi Chime Studio",
             "manufacturer": "UniFi Chime Studio",
             "model": "Home Assistant App",
-            "sw_version": "1.0.0",
+            "sw_version": "1.1.0",
         }
         avail = f"{prefix}/availability"
 

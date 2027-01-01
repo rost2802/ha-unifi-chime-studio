@@ -185,6 +185,70 @@ class TestUniFiChimeStudio(unittest.TestCase):
         self.assertEqual(sanitized["rtspsStreams"], "**REDACTED**")
         self.assertEqual(sanitized["speakerSettings"]["ringtoneId"], "rt_abc123")
 
+    def test_dual_id_files_ringtones_resolution_for_chime_and_g6_entry(self) -> None:
+        client = UniFiProtectClient(self.store)
+        file_ringtones = [
+            {
+                "id": "6a76d60801216103e40003ef",
+                "name": "Default.mp3",
+                "originalName": "Default",
+                "size": 209972,
+                "metadata": {"isDefault": True, "supportedBy": ["chime", "speaker"]},
+            },
+            {
+                "id": "6a76d608012d6103e40003f0",
+                "name": "Default.ogg",
+                "originalName": "Default",
+                "size": 28798,
+                "metadata": {"isDefault": True, "supportedBy": ["doorbell"]},
+            },
+            {
+                "id": "7a4bfa60-f0e6-11b1-29e7-590471b6512b.mp3",
+                "name": "7a4bfa60-f0e6-11b1-29e7-590471b6512b.mp3",
+                "originalName": "all i want for christmas",
+                "size": 124051,
+                "metadata": {"supportedBy": ["chime", "speaker"]},
+            },
+            {
+                "id": "7a4bfa60-f0e6-11b1-29e7-590471b6512b.ogg",
+                "name": "7a4bfa60-f0e6-11b1-29e7-590471b6512b.ogg",
+                "originalName": "all i want for christmas",
+                "size": 57069,
+                "metadata": {"supportedBy": ["doorbell"]},
+            },
+        ]
+        bootstrap = {
+            "ringtones": [
+                {"id": "6a76d60802bc6103e40003fd", "name": "Default", "isDefault": True},
+                {"id": "6b146d4b003e8c03e407c9e0", "name": "all i want for christmas", "isDefault": False},
+            ]
+        }
+        ringtones = client._extract_ringtones(bootstrap, chimes=[], file_ringtones=file_ringtones)
+        self.assertEqual(len(ringtones), 2)
+        self.store.update_protect_cache([], [], ringtones)
+
+        # Resolving from ANY ID (chime ID, doorbell ID, bootstrap ID, or name) gives exact target ID
+        self.assertEqual(
+            client.resolve_ringtone_id("6b146d4b003e8c03e407c9e0", "chime"),
+            "7a4bfa60-f0e6-11b1-29e7-590471b6512b.mp3",
+        )
+        self.assertEqual(
+            client.resolve_ringtone_id("6b146d4b003e8c03e407c9e0", "doorbell"),
+            "7a4bfa60-f0e6-11b1-29e7-590471b6512b.ogg",
+        )
+        self.assertEqual(
+            client.resolve_ringtone_id("7a4bfa60-f0e6-11b1-29e7-590471b6512b.mp3", "doorbell"),
+            "7a4bfa60-f0e6-11b1-29e7-590471b6512b.ogg",
+        )
+        self.assertEqual(
+            client.resolve_ringtone_id("Default", "chime"),
+            "6a76d60801216103e40003ef",
+        )
+        self.assertEqual(
+            client.resolve_ringtone_id("Default", "doorbell"),
+            "6a76d608012d6103e40003f0",
+        )
+
     def test_url_ssrf_guard_and_name_sanitization(self) -> None:
         self.assertEqual(sanitize_protect_name("123 jingle bells!@#"), "Tone 123 jingle bells")
         for bad in (

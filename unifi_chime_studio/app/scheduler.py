@@ -179,13 +179,15 @@ class PresetScheduler:
                 camera_id = db_cfg.get("camera_id")
                 ringtone_id = db_cfg.get("ringtone_id") or None
                 ring_volume = db_cfg.get("ring_volume")
-                if not camera_id or (ringtone_id is None and ring_volume is None):
+                repeat_times = db_cfg.get("repeat_times")
+                if not camera_id or (ringtone_id is None and ring_volume is None and repeat_times is None):
                     continue
                 try:
                     res = await self.protect.set_doorbell_tone(
                         camera_id=camera_id,
                         ringtone_id=ringtone_id,
                         ring_volume=ring_volume,
+                        repeat_times=repeat_times,
                     )
                     results.append({"type": "doorbell", "camera_id": camera_id, "result": res})
                 except Exception as exc:

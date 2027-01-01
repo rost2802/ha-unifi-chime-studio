@@ -18,7 +18,7 @@ from .protect_client import UniFiProtectClient
 from .scheduler import PresetScheduler
 
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 STATIC_DIR = Path(__file__).parent / "static"
 
 
@@ -59,6 +59,7 @@ class ChimeTestRequest(BaseModel):
 class DoorbellToneRequest(BaseModel):
     ringtone_id: str | None = None
     ring_volume: int | None = Field(default=None, ge=0, le=100)
+    repeat_times: int | None = Field(default=None, ge=1, le=10)
     field_path_override: str | None = None
 
 
@@ -235,6 +236,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 camera_id=camera_id,
                 ringtone_id=body.ringtone_id,
                 ring_volume=body.ring_volume,
+                repeat_times=body.repeat_times,
                 field_path_override=body.field_path_override,
             )
             await protect.discover()
