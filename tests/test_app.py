@@ -164,6 +164,75 @@ class TestUniFiChimeStudio(unittest.TestCase):
         protect.set_chime_ring_setting.assert_awaited_once()
         protect.set_doorbell_tone.assert_awaited_once()
 
+    def test_manual_override_stays_active_until_next_schedule_transition(self) -> None:
+        self.store.update_settings({"protect_host": "https://192.168.1.1", "scheduler_enabled": True})
+        p_std = self.store.upsert_preset(
+            {
+                "name": "Standard",
+                "is_default": True,
+                "chimes": [{"chime_id": "ch1", "camera_id": "cam1", "ringtone_id": "rt_std", "volume": 100, "repeat_times": 1}],
+                "doorbells": [{"camera_id": "cam1", "ringtone_id": "rt_std_ogg", "ring_volume": 30, "repeat_times": 1}],
+            }
+        )
+        p_test = self.store.upsert_preset(
+            {
+                "name": "Test",
+                "is_default": False,
+                "chimes": [{"chime_id": "ch1", "camera_id": "cam1", "ringtone_id": "rt_test", "volume": 88, "repeat_times": 2}],
+                "doorbells": [{"camera_id": "cam1", "ringtone_id": "rt_test_ogg", "ring_volume": 88, "repeat_times": 2}],
+            }
+        )
+        p_xmas = self.store.upsert_preset(
+            {
+                "name": "Weihnachten",
+                "is_default": False,
+                "chimes": [{"chime_id": "ch1", "camera_id": "cam1", "ringtone_id": "rt_xmas", "volume": 100, "repeat_times": 1}],
+                "doorbells": [{"camera_id": "cam1", "ringtone_id": "rt_xmas_ogg", "ring_volume": 30, "repeat_times": 1}],
+            }
+        )
+        self.store.upsert_schedule(
+            {
+                "name": "Weihnachten",
+                "preset_id": p_xmas["id"],
+                "recurring": True,
+                "start_date": "12-01",
+                "end_date": "12-26",
+                "priority": 20,
+                "enabled": True,
+            }
+        )
+
+        protect = UniFiProtectClient(self.store)
+        protect.set_chime_ring_setting = AsyncMock(return_value={"success": True})
+        protect.set_doorbell_tone = AsyncMock(return_value={"success": True})
+        sched = PresetScheduler(self.store, protect)
+
+        jan1 = datetime(2027, 1, 1, 12, 0)
+        # 1. Initial tick applies Standard
+        asyncio.run(sched.evaluate_once(force=False, now=jan1))
+        self.assertEqual(self.store.get_state()["active_preset_id"], p_std["id"])
+        self.assertFalse(self.store.get_state()["manual_override"])
+
+        # 2. User manually activates Test preset via GUI
+        asyncio.run(sched.apply_preset(p_test["id"], reason="GUI", now=jan1))
+        self.assertEqual(self.store.get_state()["active_preset_id"], p_test["id"])
+        self.assertTrue(self.store.get_state()["manual_override"])
+
+        # 3. Subsequent 60s tick in the SAME window MUST NOT revert Test back to Standard
+        tick_res = asyncio.run(sched.evaluate_once(force=False, now=datetime(2027, 1, 1, 12, 1)))
+        self.assertTrue(tick_res.get("unchanged"))
+        self.assertTrue(tick_res.get("manual_override"))
+        self.assertEqual(self.store.get_state()["active_preset_id"], p_test["id"])
+
+        # 4. Real transition on Dec 1 automatically switches to Weihnachten and clears manual override
+        asyncio.run(sched.evaluate_once(force=False, now=datetime(2027, 12, 1, 0, 1)))
+        self.assertEqual(self.store.get_state()["active_preset_id"], p_xmas["id"])
+        self.assertFalse(self.store.get_state()["manual_override"])
+
+        # 5. Real transition on Dec 27 automatically returns to Standard
+        asyncio.run(sched.evaluate_once(force=False, now=datetime(2027, 12, 27, 0, 1)))
+        self.assertEqual(self.store.get_state()["active_preset_id"], p_std["id"])
+
     def test_protect_diagnostics_redaction_and_doorbell_detection(self) -> None:
         client = UniFiProtectClient(self.store)
         raw_g6 = {

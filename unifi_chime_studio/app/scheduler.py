@@ -142,11 +142,24 @@ class PresetScheduler:
 
         return None, None
 
+    @staticmethod
+    def schedule_key(schedule: dict[str, Any] | None, preset: dict[str, Any] | None) -> str:
+        if schedule and schedule.get("id"):
+            return f"schedule:{schedule['id']}"
+        if preset and preset.get("id"):
+            return f"default:{preset['id']}"
+        return "none"
+
+    def current_schedule_key(self, now: datetime | None = None) -> str:
+        sc, pr = self.resolve_active_schedule(now=now)
+        return self.schedule_key(sc, pr)
+
     async def apply_preset(
         self,
         preset_id: str,
         schedule_id: str | None = None,
         reason: str = "manual",
+        now: datetime | None = None,
     ) -> dict[str, Any]:
         preset = self.store.get_preset(preset_id)
         if not preset:
@@ -193,7 +206,14 @@ class PresetScheduler:
                 except Exception as exc:
                     errors.append(f"Doorbell {camera_id}: {exc}")
 
-            self.store.set_active_status(preset_id=preset_id, schedule_id=schedule_id)
+            is_manual = reason in ("GUI", "MQTT", "manual")
+            cur_key = self.current_schedule_key(now=now)
+            self.store.set_active_status(
+                preset_id=preset_id,
+                schedule_id=schedule_id,
+                manual_override=is_manual,
+                last_schedule_key=cur_key,
+            )
             if errors:
                 self.store.add_log(
                     "warning",
@@ -219,30 +239,49 @@ class PresetScheduler:
                 "errors": errors,
             }
 
-    async def evaluate_once(self, force: bool = False) -> dict[str, Any]:
+    async def evaluate_once(self, force: bool = False, now: datetime | None = None) -> dict[str, Any]:
         settings = self.store.get_settings()
         if not settings.get("scheduler_enabled", True) and not force:
             return {"skipped": True, "reason": "scheduler_disabled"}
         if not settings.get("protect_host"):
             return {"skipped": True, "reason": "protect_not_configured"}
 
-        winning_schedule, target_preset = self.resolve_active_schedule()
+        winning_schedule, target_preset = self.resolve_active_schedule(now=now)
         if not target_preset:
             return {"skipped": True, "reason": "no_matching_or_default_preset"}
 
         state = self.store.get_state()
         target_pid = target_preset["id"]
         target_sid = winning_schedule["id"] if winning_schedule else None
+        cur_key = self.schedule_key(winning_schedule, target_preset)
+        prev_key = state.get("last_schedule_key")
+        manual_override = bool(state.get("manual_override", False))
 
-        if not force and state.get("active_preset_id") == target_pid and state.get("active_schedule_id") == target_sid:
-            return {
-                "unchanged": True,
-                "active_preset_id": target_pid,
-                "active_schedule_id": target_sid,
-            }
+        if not force:
+            # Respect manual presets/changes until the active schedule window actually transitions
+            if manual_override and prev_key == cur_key:
+                return {
+                    "unchanged": True,
+                    "manual_override": True,
+                    "active_preset_id": state.get("active_preset_id"),
+                    "active_schedule_id": state.get("active_schedule_id"),
+                }
+            if state.get("active_preset_id") == target_pid and state.get("active_schedule_id") == target_sid:
+                if prev_key != cur_key:
+                    self.store.set_active_status(
+                        preset_id=target_pid,
+                        schedule_id=target_sid,
+                        manual_override=False,
+                        last_schedule_key=cur_key,
+                    )
+                return {
+                    "unchanged": True,
+                    "active_preset_id": target_pid,
+                    "active_schedule_id": target_sid,
+                }
 
         reason = f"Zeitplan: {winning_schedule['name']}" if winning_schedule else "Standard-Preset"
-        return await self.apply_preset(target_pid, schedule_id=target_sid, reason=reason)
+        return await self.apply_preset(target_pid, schedule_id=target_sid, reason=reason, now=now)
 
     async def _loop(self) -> None:
         # Initial gentle wait so app starts fast

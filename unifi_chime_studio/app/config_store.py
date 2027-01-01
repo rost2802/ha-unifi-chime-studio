@@ -50,6 +50,8 @@ DEFAULT_STATE: dict[str, Any] = {
     "schedules": [],
     "active_preset_id": None,
     "active_schedule_id": None,
+    "manual_override": False,
+    "last_schedule_key": None,
     "last_applied_at": None,
     "ringtone_cache": [],
     "devices_cache": {"chimes": [], "doorbells": []},
@@ -300,11 +302,23 @@ class ConfigStore:
         self,
         preset_id: str | None,
         schedule_id: str | None = None,
+        manual_override: bool = False,
+        last_schedule_key: str | None = None,
     ) -> None:
         with self._lock:
             self._state["active_preset_id"] = preset_id
             self._state["active_schedule_id"] = schedule_id
+            self._state["manual_override"] = bool(manual_override)
+            if last_schedule_key is not None:
+                self._state["last_schedule_key"] = last_schedule_key
             self._state["last_applied_at"] = datetime.now(timezone.utc).isoformat()
+            self._save_state()
+
+    def set_manual_override(self, last_schedule_key: str | None = None) -> None:
+        with self._lock:
+            self._state["manual_override"] = True
+            if last_schedule_key is not None:
+                self._state["last_schedule_key"] = last_schedule_key
             self._save_state()
 
     def update_protect_cache(

@@ -171,8 +171,13 @@ function renderDevices(chimes, doorbells, ringtones, ov) {
   // Active preset pill
   const activePreset = (ov.presets || []).find((p) => p.id === ov.active_preset_id);
   const activeSchedule = (ov.schedules || []).find((s) => s.id === ov.active_schedule_id);
+  const modeSuffix = ov.manual_override
+    ? " (Manuell aktiv)"
+    : activeSchedule
+      ? ` (${activeSchedule.name})`
+      : "";
   $("#active-preset-summary").innerHTML = activePreset
-    ? `<span class="status-pill ok">${esc(activePreset.icon || "🎵")} Aktiv: ${esc(activePreset.name)}${activeSchedule ? ` (${esc(activeSchedule.name)})` : ""}</span>`
+    ? `<span class="status-pill ${ov.manual_override ? "warn" : "ok"}">${esc(activePreset.icon || "🎵")} Aktiv: ${esc(activePreset.name)}${esc(modeSuffix)}</span>`
     : `<span class="status-pill neutral">Kein aktives Preset</span>`;
 
   // Chimes
@@ -245,7 +250,7 @@ function renderDevices(chimes, doorbells, ringtones, ov) {
             </div>
             <div class="stack">
               <label class="field">
-                <span>Klingelton an der Türklingel (UniFi Protect)</span>
+                <span>Besucherton / Klingelton an der Türklingel (UniFi Protect)</span>
                 <select class="db-tone-select">
                   <option value="">— Ton unverändert lassen —</option>
                   ${ringtoneOptionsHtml(ringtones, tc.current_ringtone_id || "", "doorbell")}
@@ -607,7 +612,7 @@ function openPresetModal(preset = null) {
           <strong>🚪 Türklingel: ${esc(db.name)}</strong>
           <div class="stack mt-sm">
             <label class="field">
-              <span>Türklingel-Ton außen (optional)</span>
+              <span>Besucherton / Türklingel-Ton außen (optional)</span>
               <select class="pr-db-tone">
                 <option value="">— Nicht ändern —</option>
                 ${ringtoneOptionsHtml(ringtones, existing.ringtone_id || "", "doorbell")}

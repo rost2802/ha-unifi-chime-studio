@@ -18,7 +18,7 @@ from .protect_client import UniFiProtectClient
 from .scheduler import PresetScheduler
 
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 STATIC_DIR = Path(__file__).parent / "static"
 
 
@@ -162,6 +162,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             "schedules": state.get("schedules") or [],
             "active_preset_id": state.get("active_preset_id"),
             "active_schedule_id": state.get("active_schedule_id"),
+            "manual_override": bool(state.get("manual_override", False)),
             "last_applied_at": state.get("last_applied_at"),
             "logs": store.list_logs(60),
         }
@@ -211,6 +212,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 volume=body.volume,
                 repeat_times=body.repeat_times,
             )
+            store.set_manual_override(scheduler.current_schedule_key())
             await protect.discover()
             await mqtt_bridge.publish_discovery_and_state()
             return res
@@ -239,6 +241,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 repeat_times=body.repeat_times,
                 field_path_override=body.field_path_override,
             )
+            store.set_manual_override(scheduler.current_schedule_key())
             await protect.discover()
             await mqtt_bridge.publish_discovery_and_state()
             return res

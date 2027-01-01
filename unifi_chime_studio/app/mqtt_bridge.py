@@ -213,7 +213,7 @@ class MqttBridge:
             "name": "UniFi Chime Studio",
             "manufacturer": "UniFi Chime Studio",
             "model": "Home Assistant App",
-            "sw_version": "1.2.0",
+            "sw_version": "1.2.1",
         }
         avail = f"{prefix}/availability"
 
@@ -368,6 +368,7 @@ class MqttBridge:
                 chime_id = sub.split("/")[1]
                 rt_id = self._ringtone_name_to_id.get(payload) or payload
                 await self.protect.set_chime_ring_setting(chime_id=chime_id, camera_id=None, ringtone_id=rt_id)
+                self.store.set_manual_override(self.scheduler.current_schedule_key())
                 await self.protect.discover()
                 await self.publish_discovery_and_state()
             elif sub.startswith("chime/") and sub.endswith("/test"):
@@ -377,6 +378,7 @@ class MqttBridge:
                 cam_id = sub.split("/")[1]
                 rt_id = self._ringtone_name_to_id.get(payload) or payload
                 await self.protect.set_doorbell_tone(camera_id=cam_id, ringtone_id=rt_id)
+                self.store.set_manual_override(self.scheduler.current_schedule_key())
                 await self.protect.discover()
                 await self.publish_discovery_and_state()
         except Exception as exc:

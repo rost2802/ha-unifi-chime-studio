@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.1
+- **Bugfix (Zeitplan-Überschreibung):** Manuell aktivierte Presets (z. B. ein Test-Preset) oder manuelle Tonwechsel über GUI/MQTT werden nicht mehr nach wenigen Sekunden vom 60-Sekunden-Zeitplan auf das Standard-Preset zurückgesetzt, sondern bleiben aktiv, bis tatsächlich der nächste Zeitplan-Wechsel ansteht (oder man „Jetzt prüfen“ klickt).
+- Anzeige-Badge `(Manuell aktiv)` in der Geräte-Übersicht sowie präzisere Bezeichnung **Besucherton / Klingelton an der Türklingel**.
+
 ## 1.2.0
 - Ausführliche Schritt-für-Schritt-Anleitung mit durchgängig englischen und deutschen UniFi-OS-, UniFi-Protect- und Home-Assistant-Menübezeichnungen in `README.md`, `DOCS.md` sowie als neuer Tab **📖 Anleitung** direkt in der App-Oberfläche.
 - **📜 Aktivitätsprotokoll** aus dem Tab *Presets & Zeitpläne* in den Tab **⚙️ Einstellungen & Diagnose** verschoben.
