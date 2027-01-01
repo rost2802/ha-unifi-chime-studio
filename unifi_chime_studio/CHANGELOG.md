@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.4.0
+- **UniFi Protect Slot-Limit (grafisch & geschützt):**
+  - Segmentierter 10-Slot-Balken mit getrennter Anzeige für *Standardtöne*, *eigene Töne* und *freie Slots* (inkl. Ampelwarnung ab 8/10 und Limit-Hinweis bei 10/10) im Tab **🏠 Geräte & Töne**, im **🎚️ Sound-Studio** sowie als kompakter Hinweis im Audio-Editor.
+  - Vorab-Warnung und verständliche Fehlermeldung beim Direkt-Upload (`☁️ Zu Protect`), wenn das Protect-Limit erreicht ist.
+  - Eigene (nicht-Standard-)Töne können direkt aus der Protect-Übersicht gelöscht werden (`DELETE /api/protect/ringtones/{id}`), inkl. Prüfung und Warnung, falls der Ton noch auf einem Gerät oder in einem Preset genutzt wird.
+- **Abspielbare Protect-Töne:**
+  - Alle verfügbaren Töne in UniFi Protect im Tab **🏠 Geräte & Töne** besitzen nun einen **`▶`/`⏹`-Button** zur direkten Browser-Vorschau (`GET /api/protect/ringtones/{id}/stream`) sowie einen **`🔔`-Button** zum kurzen Anhören direkt auf dem Smart Chime.
+- **Home Assistant Speicher-Visualisierung:**
+  - Fortschrittsbalken für freien/belegten Speicher auf der Home-Assistant-Datendisk (`/data`) sowie genaue App-Belegung (Rohdateien, Protect-MP3s, Konfiguration/Verlauf) im **🎚️ Sound-Studio** und als Detailkarte **💾 Speicher & Systemstatus** unter **⚙️ Einstellungen & Diagnose**.
+- **Zeitplan- & Preset-Komfort:**
+  - **Wochentags-Auswahl (`Mo–So`)** direkt im Zeitplan-Editor (inkl. neuer Schnellvorlage *🛌 Wochenende leise*).
+  - **🔮 Zeitplan-Simulator (Trockentest):** Prüft für jedes beliebige Datum & jede Uhrzeit (`POST /api/schedules/simulate`), welcher Zeitplan und welches Preset greifen würden – ohne etwas auf Protect zu ändern.
+  - **1-Klick-Snapshot im Preset-Editor:** Button *📥 Aktuellen Protect-Stand übernehmen* kopiert die aktuellen Einstellungen aller Chimes & Türklingeln direkt ins Preset.
+  - **JSON Backup Export & Import:** Presets & Zeitpläne jederzeit per Klick sichern und importieren (`GET /api/backup/export`, `POST /api/backup/import`) – garantiert ohne Passwörter oder API-Keys.
+- **Zweisprachige Weboberfläche (`DE / EN`):**
+  - Sofortiger Sprachumschalter (`DE | EN`) oben in der Topbar und in den Einstellungen – übersetzt die komplette Oberfläche inklusive **📖 Anleitung / 📖 Guide** bei stabilen Home-Assistant-MQTT-Entitätsnamen.
+
 ## 1.3.0
 - **Bugfixes & Sicherheit:**
   - Direkt-Upload (`POST /proxy/protect/api/files/ringtones`) wertet nun auch Listen-Antworten von Protect 7.x aus und speichert `protect_ringtone_id` zuverlässig (Badge *In Protect hochgeladen*).

@@ -30,6 +30,7 @@ jobs:
       - name: Validate YAML & JavaScript syntax
         run: |
           python3 -c "import yaml; yaml.safe_load(open('repository.yaml')); yaml.safe_load(open('unifi_chime_studio/config.yaml')); print('YAML OK')"
+          node --check unifi_chime_studio/app/static/i18n.js
           node --check unifi_chime_studio/app/static/app.js
 
       - name: Run full test suite (including ffmpeg & FastAPI TestClient)

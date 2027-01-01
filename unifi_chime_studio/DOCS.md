@@ -57,6 +57,7 @@ Im Tab **🏠 Geräte & Töne** werden alle Chimes, Türklingeln und Protect-Tö
 
 - **Smart Chimes:** Klingelton, Lautstärke (`0–100 %`), Wiederholungen (`1–10`) direkt umschalten oder mit **🔔 Testen** sofort anhören.
 - **Türklingeln (z. B. G6 Entry):** Klingelton außen (`speakerSettings.ringtoneId` – in UniFi Protect je nach Oberfläche **EN:** `Doorbell Tone` / **DE Browser:** `Türklingelton` / **DE iOS-App:** `Besucherton`), Lautstärke (`ringVolume`) und Wiederholungen (`repeatTimes`) direkt in UniFi Protect ändern.
+- **Verfügbare Protect-Töne & Slot-Anzeige:** Segmentierter 10-Slot-Balken (Standardtöne vs. eigene Töne vs. freie Plätze), direkte **▶ Browser-Vorschau**, **🔔 Chime-Testwiedergabe** sowie **🗑 Löschen** eigener Protect-Töne direkt aus der Oberfläche.
 - **Dual-ID-Unterstützung (Protect 6.x / 7.x):** UniFi Protect legt pro Ton unter `/api/files/ringtones` eine `.mp3` (Chime) und eine `.ogg` (Türklingel) ab. Chime Studio ordnet beide automatisch dem richtigen Gerät zu.
 
 ---
@@ -78,10 +79,12 @@ Im Tab **🎚️ Sound-Studio & Download**:
 
 ---
 
-## 5. Presets, Saison-Zeitpläne & Home Assistant MQTT
+## 5. Presets, Saison-Zeitpläne, Simulator & Home Assistant MQTT
 
-- **Standard-Preset:** Lege im Tab **📅 Presets & Zeitpläne** ein Preset `Standard` an und aktiviere *Als Standard-Preset verwenden* – darauf schaltet die App nach Ablauf eines Saison-Zeitplans automatisch zurück.
-- **Saison-Zeitpläne:** Jährlich wiederkehrende Datumsbereiche (`MM-TT`, z. B. Weihnachten `12-01`–`12-26`, Silvester `12-31`–`01-01`) sowie Uhrzeiten (z. B. Nachtruhe `22:00`–`07:00`). Bei Überschneidungen gewinnt die **höhere Priorität**.
+- **Standard-Preset & 1-Klick-Snapshot:** Lege im Tab **📅 Presets & Zeitpläne** ein Preset `Standard` an (Tipp: per **📥 Aktuellen Protect-Stand übernehmen**) und aktiviere *Als Standard-Preset verwenden* – darauf schaltet die App nach Ablauf eines Saison-Zeitplans automatisch zurück.
+- **Saison- & Wochentags-Zeitpläne:** Jährlich wiederkehrende Datumsbereiche (`MM-TT`, z. B. Weihnachten `12-01`–`12-26`, Silvester `12-31`–`01-01`), optionale **Wochentage (`Mo–So`)** sowie Uhrzeiten (z. B. Nachtruhe `22:00`–`07:00`). Bei Überschneidungen gewinnt die **höhere Priorität**.
+- **Zeitplan-Simulator & JSON-Backup:** Prüfe beliebige Daten & Uhrzeiten trocken im **🔮 Zeitplan-Simulator** und sichere/importiere deine Presets & Zeitpläne per **⬇ Backup** / **⬆ Import** (ohne Passwörter).
+- **Zweisprachige Oberfläche (`DE / EN`):** Oben rechts oder unter *Einstellungen* jederzeit zwischen Deutsch und Englisch umschalten (inkl. In-App-Anleitung; MQTT-Entitätsnamen in Home Assistant bleiben stabil).
 - **Home Assistant MQTT Discovery:** Unter **EN:** `Settings → Devices & Services → MQTT` / **DE:** `Einstellungen → Geräte & Dienste → MQTT` legt die App automatisch `select`-Entitäten (*Aktives Preset*, *Klingelton* pro Chime, *Türklingel-Ton* pro G6 Entry), einen `switch` (*Zeitpläne aktiv*), einen `button` (*Klingelton testen*) und einen `sensor` (*Aktiver Zeitplan*) an. Damit kannst du Presets auch jederzeit aus eigenen HA-Automationen heraus per `select.select_option` umschalten.
 
 ---
@@ -89,6 +92,7 @@ Im Tab **🎚️ Sound-Studio & Download**:
 ## 6. Einstellungen, API-Diagnose & Aktivitätsprotokoll
 
 Im Tab **⚙️ Einstellungen & Diagnose** findest du:
+- **💾 Speicher & Systemstatus:** Zeigt freien/belegten Speicher auf der Home-Assistant-Datendisk (`/data`) sowie den Speicherverbrauch von Chime Studio (Rohdateien, fertige MP3s, Konfiguration).
 - **🩺 API-Diagnose starten:** Zeigt die bereinigte Protect-API-Struktur (Passwörter, Tokens, IPs, MAC-Adressen und RTSP-URLs werden automatisch durch `**REDACTED**` ersetzt).
 - **📜 Aktivitätsprotokoll:** Zeigt alle durchgeführten Tonwechsel, Zeitplan-Ausführungen, Uploads und eventuelle Hinweise/Fehler.
 - **Erweiterte Protect-Pfade:** Ermöglicht bei Bedarf das manuelle Überschreiben des Türklingel-Tonfelds (Standard: automatische Erkennung, z. B. `speakerSettings.ringtoneId`) oder des Upload-Endpunkts.

@@ -41,6 +41,7 @@ from app.config_store import ConfigStore
 from app.protect_client import (
     UniFiProtectClient,
     _extract_uploaded_ringtone_id,
+    _looks_like_audio,
     sanitize_for_diagnostics,
 )
 from app.scheduler import (
@@ -414,6 +415,118 @@ class TestUniFiChimeStudio(unittest.TestCase):
         self.assertEqual(client.resolve_ringtone_id("Default", "doorbell"), "6a76d608012d6103e40003f0")
         self.assertEqual(client.resolve_ringtone_name("6a76d60801216103e40003ef"), "Default")
 
+    def test_storage_stats_and_protect_slot_metrics(self) -> None:
+        (self.store.raw_audio_dir / "sample.wav").write_bytes(b"\x00" * 4096)
+        (self.store.export_audio_dir / "sample.mp3").write_bytes(b"ID3" + b"\x00" * 2048)
+        self.store.upsert_sound({"id": "snd1", "name": "Sample", "raw_file": "sample.wav", "mp3_file": "sample.mp3"})
+
+        stats = self.store.get_storage_stats()
+        self.assertEqual(stats["raw_audio_bytes"], 4096)
+        self.assertEqual(stats["export_mp3_bytes"], 2051)
+        self.assertGreaterEqual(stats["app_total_bytes"], 6147)
+        self.assertEqual(stats["sound_count"], 1)
+        self.assertGreater(stats["disk_total_bytes"], 0)
+        self.assertIn(stats["status"], ("ok", "warn", "critical"))
+
+        def _make_tones(n_def: int, n_custom: int) -> list[dict]:
+            out = [{"id": f"d{i}", "name": f"Def{i}", "is_default": True} for i in range(n_def)]
+            out += [{"id": f"c{i}", "name": f"Custom{i}", "is_default": False} for i in range(n_custom)]
+            return out
+
+        self.store.update_protect_cache([], [], _make_tones(4, 3))
+        s_ok = self.store.get_protect_slot_stats()
+        self.assertEqual((s_ok["total"], s_ok["default_count"], s_ok["custom_count"], s_ok["free_slots"]), (7, 4, 3, 3))
+        self.assertEqual(s_ok["status"], "ok")
+        self.assertFalse(s_ok["is_full"])
+
+        self.store.update_protect_cache([], [], _make_tones(4, 5))
+        self.assertEqual(self.store.get_protect_slot_stats()["status"], "warn")
+
+        self.store.update_protect_cache([], [], _make_tones(4, 6))
+        s_full = self.store.get_protect_slot_stats()
+        self.assertTrue(s_full["is_full"])
+        self.assertEqual(s_full["status"], "full")
+        self.assertEqual(s_full["free_slots"], 0)
+
+    def test_ringtone_usage_local_preview_and_delete_guards(self) -> None:
+        self.store.update_settings({"protect_host": "https://192.168.1.1", "username": "admin", "password": "pw"})
+        rt_default = {
+            "id": "def-mp3",
+            "name": "Default",
+            "chime_ringtone_id": "def-mp3",
+            "doorbell_ringtone_id": "def-ogg",
+            "bootstrap_ringtone_id": "def-boot",
+            "all_ids": ["def-mp3", "def-ogg", "def-boot"],
+            "is_default": True,
+        }
+        rt_custom = {
+            "id": "xmas-uuid.mp3",
+            "name": "Jingle Bells",
+            "chime_ringtone_id": "xmas-uuid.mp3",
+            "doorbell_ringtone_id": "xmas-uuid.ogg",
+            "bootstrap_ringtone_id": "boot-xmas-1",
+            "chime_file_name": "xmas-uuid.mp3",
+            "all_ids": ["xmas-uuid.mp3", "xmas-uuid.ogg", "boot-xmas-1"],
+            "is_default": False,
+        }
+        self.store.update_protect_cache(
+            chimes=[{"id": "ch1", "name": "Flur Chime", "ring_settings": [{"ringtoneId": "xmas-uuid.mp3"}]}],
+            doorbells=[{"id": "cam1", "name": "G6 Entry", "tone_control": {"current_ringtone_id": "xmas-uuid.ogg"}}],
+            ringtones=[rt_default, rt_custom],
+        )
+        self.store.upsert_preset(
+            {
+                "name": "Weihnachten",
+                "chimes": [{"chime_id": "ch1", "ringtone_id": "xmas-uuid.mp3"}],
+                "doorbells": [],
+            }
+        )
+
+        # Local matching sound enables instant preview without remote call
+        mp3_bytes = b"ID3" + b"\x00" * 256
+        (self.store.export_audio_dir / "s1.mp3").write_bytes(mp3_bytes)
+        self.store.upsert_sound(
+            {"id": "s1", "name": "Jingle Bells", "mp3_file": "s1.mp3", "protect_ringtone_id": "xmas-uuid.mp3"}
+        )
+
+        usage = self.store.find_ringtone_usage(rt_custom)
+        self.assertEqual(usage["chimes"], ["Flur Chime"])
+        self.assertEqual(usage["doorbells"], ["G6 Entry"])
+        self.assertEqual(usage["presets"], ["Weihnachten"])
+
+        client = UniFiProtectClient(self.store)
+        audio_data, media_type, fname = asyncio.run(client.fetch_ringtone_audio("xmas-uuid.mp3"))
+        self.assertEqual(audio_data, mp3_bytes)
+        self.assertEqual(media_type, "audio/mpeg")
+        self.assertTrue(fname.endswith(".mp3"))
+
+        # Validate audio sniffing helper rejects JSON/HTML and accepts MP3/OGG
+        class _FakeResp:
+            def __init__(self, status_code: int, content: bytes, ct: str) -> None:
+                self.status_code = status_code
+                self.content = content
+                self.headers = {"content-type": ct}
+
+        self.assertEqual(_looks_like_audio(_FakeResp(200, b"ID3" + b"\x00" * 200, "application/octet-stream")), "audio/mpeg")
+        self.assertEqual(_looks_like_audio(_FakeResp(200, b"OggS" + b"\x00" * 200, "audio/ogg")), "audio/ogg")
+        self.assertIsNone(_looks_like_audio(_FakeResp(200, b'{"error": "nope"}' * 20, "application/json")))
+        self.assertIsNone(_looks_like_audio(_FakeResp(200, b"<html>not audio</html>" * 20, "text/html")))
+
+        # Default ringtone cannot be deleted
+        with self.assertRaises(ValueError):
+            asyncio.run(client.delete_ringtone("def-mp3"))
+
+        # In-use custom ringtone requires force=True
+        with self.assertRaises(ValueError):
+            asyncio.run(client.delete_ringtone("xmas-uuid.mp3", force=False))
+
+        # Force delete calls DELETE /proxy/protect/api/ringtones/{bootstrap_id} & clears local ref
+        client.local_request = AsyncMock(return_value=types.SimpleNamespace(status_code=204, text=""))
+        del_res = asyncio.run(client.delete_ringtone("xmas-uuid.mp3", force=True))
+        self.assertTrue(del_res["deleted"])
+        self.assertEqual(del_res["endpoint"], "/proxy/protect/api/ringtones/boot-xmas-1")
+        self.assertIsNone(self.store.get_sound("s1")["protect_ringtone_id"])
+
     def test_url_ssrf_guard_and_name_sanitization(self) -> None:
         self.assertEqual(sanitize_protect_name("123 jingle bells!@#"), "Tone 123 jingle bells")
         for bad in (
@@ -426,14 +539,103 @@ class TestUniFiChimeStudio(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_external_url(bad)
 
+    def test_schedule_simulator_and_weekdays(self) -> None:
+        p_std = self.store.upsert_preset({"name": "Standard", "is_default": True, "chimes": [], "doorbells": []})
+        p_xmas = self.store.upsert_preset({"name": "Weihnachten", "icon": "🎄", "chimes": [], "doorbells": []})
+        p_quiet = self.store.upsert_preset({"name": "Nachtruhe", "icon": "🌙", "chimes": [], "doorbells": []})
+
+        self.store.upsert_schedule(
+            {
+                "name": "Weihnachten",
+                "preset_id": p_xmas["id"],
+                "recurring": True,
+                "start_date": "12-01",
+                "end_date": "12-26",
+                "priority": 20,
+                "enabled": True,
+            }
+        )
+        self.store.upsert_schedule(
+            {
+                "name": "Wochenende leise",
+                "preset_id": p_quiet["id"],
+                "recurring": True,
+                "start_time": "22:00",
+                "end_time": "09:00",
+                "weekdays": [5, 6],  # Sat, Sun
+                "priority": 55,
+                "enabled": True,
+            }
+        )
+
+        sched = PresetScheduler(self.store, UniFiProtectClient(self.store))
+        # Saturday Dec 19, 2026 at 23:00 -> Weekend Quiet (Prio 55) overrides Christmas (Prio 20)
+        sim_sat = sched.simulate(datetime(2026, 12, 19, 23, 0))
+        self.assertEqual(sim_sat["winning_schedule"]["name"], "Wochenende leise")
+        self.assertEqual(sim_sat["target_preset"]["id"], p_quiet["id"])
+        self.assertEqual(len(sim_sat["matching_schedules"]), 2)
+        self.assertFalse(sim_sat["is_default_fallback"])
+
+        # Tuesday Dec 22, 2026 at 23:00 -> weekday filter excludes Weekend Quiet -> Christmas wins
+        sim_tue = sched.simulate(datetime(2026, 12, 22, 23, 0))
+        self.assertEqual(sim_tue["winning_schedule"]["name"], "Weihnachten")
+        self.assertEqual(sim_tue["target_preset"]["id"], p_xmas["id"])
+
+        # Summer Wednesday -> fallback to Standard default preset
+        sim_sum = sched.simulate(datetime(2026, 7, 15, 14, 0))
+        self.assertIsNone(sim_sum["winning_schedule"])
+        self.assertTrue(sim_sum["is_default_fallback"])
+        self.assertEqual(sim_sum["target_preset"]["id"], p_std["id"])
+
+    def test_backup_export_import_and_language_normalization(self) -> None:
+        pub = self.store.update_settings({"api_key": "secret-key", "password": "secret-pw", "language": "EN"})
+        self.assertEqual(pub["language"], "en")
+        self.assertEqual(self.store.update_settings({"language": "fr"})["language"], "de")
+
+        p1 = self.store.upsert_preset({"id": "p_std", "name": "Standard", "is_default": True, "chimes": [], "doorbells": []})
+        self.store.upsert_schedule(
+            {"id": "s_xmas", "name": "Xmas", "preset_id": p1["id"], "start_date": "12-01", "end_date": "12-26"}
+        )
+
+        exported = self.store.export_presets_and_schedules()
+        self.assertNotIn("secret-key", str(exported))
+        self.assertNotIn("secret-pw", str(exported))
+        self.assertEqual(len(exported["presets"]), 1)
+        self.assertEqual(len(exported["schedules"]), 1)
+
+        # Merge import adds new preset & skips schedule with dangling preset_id
+        res_merge = self.store.import_presets_and_schedules(
+            presets=[{"id": "p_hal", "name": "Halloween", "is_default": False, "chimes": [], "doorbells": []}],
+            schedules=[
+                {"id": "s_hal", "name": "Halloween", "preset_id": "p_hal", "start_date": "10-31", "end_date": "10-31"},
+                {"id": "s_bad", "name": "Broken", "preset_id": "missing_preset"},
+            ],
+            mode="merge",
+        )
+        self.assertEqual(res_merge, {"imported_presets": 1, "imported_schedules": 1, "skipped_schedules": 1})
+        self.assertEqual(len(self.store.list_presets()), 2)
+        self.assertEqual(len(self.store.list_schedules()), 2)
+
+        # Replace mode wipes previous presets/schedules cleanly
+        res_rep = self.store.import_presets_and_schedules(
+            presets=exported["presets"],
+            schedules=exported["schedules"],
+            mode="replace",
+        )
+        self.assertEqual(res_rep["imported_presets"], 1)
+        self.assertEqual(len(self.store.list_presets()), 1)
+        self.assertEqual(len(self.store.list_schedules()), 1)
+
     def test_ingress_relative_paths_in_frontend(self) -> None:
         html_src = (APP_ROOT / "app" / "static" / "index.html").read_text(encoding="utf-8")
         js_src = (APP_ROOT / "app" / "static" / "app.js").read_text(encoding="utf-8")
+        i18n_src = (APP_ROOT / "app" / "static" / "i18n.js").read_text(encoding="utf-8")
         self.assertNotIn('href="/static/', html_src)
         self.assertNotIn('src="/static/', html_src)
-        self.assertNotIn('"/api/', js_src)
-        self.assertNotIn("'/api/", js_src)
-        self.assertNotIn("`/api/", js_src)
+        for src in (js_src, i18n_src):
+            self.assertNotIn('"/api/', src)
+            self.assertNotIn("'/api/", src)
+            self.assertNotIn("`/api/", src)
         # Activity log lives in Settings & Diagnostics, and Guide tab exists
         sched_start = html_src.index('id="tab-schedules"')
         settings_start = html_src.index('id="tab-settings"')
@@ -511,6 +713,15 @@ class TestUniFiChimeStudio(unittest.TestCase):
             self.assertEqual(r_health.json()["status"], "ok")
             self.assertEqual(r_health.json()["version"], APP_VERSION)
 
+            r_ov = client.get("/api/overview")
+            self.assertEqual(r_ov.status_code, 200)
+            self.assertIn("protect_slots", r_ov.json())
+            self.assertIn("storage", r_ov.json())
+            self.assertEqual(r_ov.json()["protect_slots"]["max_slots"], 10)
+
+            r_missing_stream = client.get("/api/protect/ringtones/nonexistent/stream")
+            self.assertEqual(r_missing_stream.status_code, 404)
+
             r_index = client.get("/")
             self.assertEqual(r_index.status_code, 200)
             self.assertIn("UniFi Chime Studio", r_index.text)
@@ -566,6 +777,25 @@ class TestUniFiChimeStudio(unittest.TestCase):
                 },
             )
             self.assertEqual(r_bad_preset.status_code, 404)
+
+            # Dry-run schedule simulator
+            r_sim = client.post("/api/schedules/simulate", json={"timestamp": "2026-12-24T15:00"})
+            self.assertEqual(r_sim.status_code, 200)
+            self.assertEqual(r_sim.json()["winning_schedule"]["name"], "Weihnachten")
+
+            # Backup export must exclude secrets and round-trip cleanly on import
+            r_exp = client.get("/api/backup/export")
+            self.assertEqual(r_exp.status_code, 200)
+            self.assertNotIn("abc123", r_exp.text)
+            exp_data = r_exp.json()
+            self.assertEqual(exp_data["format"], "unifi-chime-studio-backup")
+
+            r_imp = client.post(
+                "/api/backup/import",
+                json={"presets": exp_data["presets"], "schedules": exp_data["schedules"], "mode": "merge"},
+            )
+            self.assertEqual(r_imp.status_code, 200)
+            self.assertEqual(r_imp.json()["imported_presets"], 1)
 
 
 if __name__ == "__main__":

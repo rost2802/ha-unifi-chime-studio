@@ -23,12 +23,16 @@ import logging
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
 from .config_store import ConfigStore
 
 logger = logging.getLogger(__name__)
+
+PROTECT_RECOMMENDED_MAX_SLOTS = 10
+MAX_AUDIO_CACHE_ENTRIES = 24
 
 # Candidate dot-paths where UniFi Protect stores a doorbell/G6 Entry's own ringtone ID
 DOORBELL_TONE_FIELD_CANDIDATES: list[str] = [
@@ -184,6 +188,27 @@ def _extract_uploaded_ringtone_id(data: Any) -> str | None:
     return None
 
 
+def _looks_like_audio(resp: httpx.Response) -> str | None:
+    """Validate that an HTTP response actually contains audio bytes (not JSON or HTML)."""
+    if resp.status_code >= 400 or not resp.content or len(resp.content) < 128:
+        return None
+    ct = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+    if ct in ("application/json", "text/html", "text/plain", "application/xml"):
+        return None
+    head = resp.content[:16].lstrip()
+    if head.startswith((b"{", b"[", b"<!", b"<html", b"<HTML")):
+        return None
+    if resp.content.startswith(b"ID3") or resp.content[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2", b"\xff\xe3"):
+        return "audio/mpeg"
+    if resp.content.startswith(b"OggS"):
+        return "audio/ogg"
+    if resp.content.startswith(b"RIFF") and resp.content[8:12] == b"WAVE":
+        return "audio/wav"
+    if ct.startswith("audio/"):
+        return ct
+    return None
+
+
 class UniFiProtectClient:
     """Dual-mode client for UniFi Protect (official Integration API + local session API)."""
 
@@ -201,6 +226,7 @@ class UniFiProtectClient:
         self._integration_client_key: tuple[str, bool] | None = None
         self._local_client: httpx.AsyncClient | None = None
         self._local_client_key: tuple[str, bool] | None = None
+        self._audio_cache: dict[str, tuple[bytes, str, str]] = {}
 
     def _cfg(self) -> dict[str, Any]:
         return self.store.get_settings()
@@ -255,6 +281,7 @@ class UniFiProtectClient:
             self._logged_in_user = ""
             self._logged_in_pw_hash = ""
             self._logged_in_verify_ssl = None
+            self._audio_cache.clear()
             await self.close()
 
     async def close(self) -> None:
@@ -518,6 +545,8 @@ class UniFiProtectClient:
                     "chime_ringtone_id": None,
                     "doorbell_ringtone_id": None,
                     "bootstrap_ringtone_id": None,
+                    "chime_file_name": None,
+                    "doorbell_file_name": None,
                     "all_ids": [],
                     "supported_by": [],
                     "is_default": False,
@@ -543,10 +572,14 @@ class UniFiProtectClient:
 
             if is_chime:
                 rec["chime_ringtone_id"] = fid
+                if item.get("name"):
+                    rec["chime_file_name"] = str(item["name"])
                 if item.get("size"):
                     rec["size"] = item.get("size")
             if is_doorbell:
                 rec["doorbell_ringtone_id"] = fid
+                if item.get("name"):
+                    rec["doorbell_file_name"] = str(item["name"])
                 if rec["size"] is None and item.get("size"):
                     rec["size"] = item.get("size")
 
@@ -1139,19 +1172,193 @@ class UniFiProtectClient:
             except Exception as exc:
                 attempts.append({"endpoint": endpoint, "error": str(exc)})
 
-        self.store.add_log(
-            "warning",
-            f"Direkt-Upload für '{display_name}' von Protect abgelehnt – nutze den MP3-Export als Fallback.",
-        )
-        return {
-            "success": False,
-            "message": (
+        slots = self.store.get_protect_slot_stats(PROTECT_RECOMMENDED_MAX_SLOTS)
+        has_400 = any(a.get("status") == 400 for a in attempts)
+        if has_400 and slots["total"] >= PROTECT_RECOMMENDED_MAX_SLOTS:
+            msg = (
+                f"UniFi Protect hat den Upload abgelehnt (HTTP 400) – vermutlich ist das Protect-Limit von "
+                f"ca. {PROTECT_RECOMMENDED_MAX_SLOTS} Tönen erreicht (aktuell {slots['total']} Töne: "
+                f"{slots['default_count']} Standard + {slots['custom_count']} eigene). "
+                "Bitte lösche zuerst einen nicht mehr benötigten eigenen Ton im Tab 'Geräte & Töne' oder in Protect."
+            )
+        else:
+            msg = (
                 "UniFi Protect hat den automatischen Upload über die bekannten Endpunkte nicht akzeptiert. "
                 "Du kannst die bereits fertig konvertierte MP3 direkt hier herunterladen, 1× in Protect "
                 "(Settings → System → Audio Files) hochladen und anschließend auf 'Mit Protect synchronisieren' klicken."
-            ),
+            )
+
+        self.store.add_log(
+            "warning",
+            f"Direkt-Upload für '{display_name}' von Protect abgelehnt.",
+            msg,
+        )
+        return {
+            "success": False,
+            "limit_likely_reached": bool(has_400 and slots["total"] >= PROTECT_RECOMMENDED_MAX_SLOTS),
+            "protect_slots": slots,
+            "message": msg,
             "attempts": attempts,
         }
+
+    # --- Preview & Delete Protect Ringtones ---
+
+    def _find_local_matching_mp3(self, rt: dict[str, Any]) -> tuple[bytes, str, str] | None:
+        """If this Protect ringtone matches a sound in the local studio library, serve its MP3 immediately."""
+        all_ids = {str(x) for x in (rt.get("all_ids") or [])}
+        for key in ("id", "chime_ringtone_id", "doorbell_ringtone_id", "bootstrap_ringtone_id"):
+            if rt.get(key):
+                all_ids.add(str(rt[key]))
+        rt_norm = re.sub(r"[^a-z0-9]+", "", str(rt.get("name") or "").lower())
+
+        for sound in self.store.list_sounds():
+            pid = str(sound.get("protect_ringtone_id") or "")
+            sname_norm = re.sub(r"[^a-z0-9]+", "", str(sound.get("name") or "").lower())
+            if (pid and pid in all_ids) or (rt_norm and sname_norm == rt_norm):
+                fname = sound.get("mp3_file")
+                if not fname:
+                    continue
+                target = (self.store.export_audio_dir / Path(fname).name).resolve()
+                if str(target).startswith(str(self.store.audio_dir.resolve())) and target.exists():
+                    return target.read_bytes(), "audio/mpeg", f"{rt.get('name') or 'tone'}.mp3"
+        return None
+
+    async def fetch_ringtone_audio(self, ringtone_ref: str) -> tuple[bytes, str, str]:
+        """Fetch audio bytes for a Protect ringtone (local match first, then Protect session proxy)."""
+        rt = self._find_cached_ringtone(ringtone_ref)
+        if not rt:
+            raise FileNotFoundError(f"Protect-Ton '{ringtone_ref}' nicht im Cache gefunden.")
+
+        cache_key = str(rt.get("id") or ringtone_ref)
+        if cache_key in self._audio_cache:
+            return self._audio_cache[cache_key]
+
+        # 1. Instant local match if uploaded via Chime Studio
+        local_match = self._find_local_matching_mp3(rt)
+        if local_match:
+            return local_match
+
+        cfg = self._cfg()
+        if not (cfg.get("username") and cfg.get("password")):
+            raise ValueError(
+                "Für die Browser-Vorschau von Protect-Tönen wird der lokale Protect-Benutzer benötigt."
+            )
+
+        candidates: list[str] = []
+        seen_paths: set[str] = set()
+
+        def _add(path: str) -> None:
+            if path not in seen_paths:
+                seen_paths.add(path)
+                candidates.append(path)
+
+        chime_fname = rt.get("chime_file_name")
+        chime_id = rt.get("chime_ringtone_id")
+        boot_id = rt.get("bootstrap_ringtone_id")
+        db_fname = rt.get("doorbell_file_name")
+        db_id = rt.get("doorbell_ringtone_id")
+
+        if chime_fname:
+            _add(f"/proxy/protect/api/files/ringtones/{quote(str(chime_fname), safe='')}")
+        if chime_id:
+            _add(f"/proxy/protect/api/files/ringtones/{quote(str(chime_id), safe='')}")
+        if boot_id:
+            _add(f"/proxy/protect/api/ringtones/{quote(str(boot_id), safe='')}/download")
+            _add(f"/proxy/protect/api/ringtones/{quote(str(boot_id), safe='')}")
+        if db_fname:
+            _add(f"/proxy/protect/api/files/ringtones/{quote(str(db_fname), safe='')}")
+        if db_id:
+            _add(f"/proxy/protect/api/files/ringtones/{quote(str(db_id), safe='')}")
+
+        for path in candidates:
+            try:
+                resp = await self.local_request("GET", path, timeout=15.0)
+                media_type = _looks_like_audio(resp)
+                if media_type:
+                    ext = ".ogg" if media_type == "audio/ogg" else ".mp3"
+                    safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", str(rt.get("name") or "tone")).strip("_") or "tone"
+                    entry = (resp.content, media_type, f"{safe_name}{ext}")
+                    if len(self._audio_cache) >= MAX_AUDIO_CACHE_ENTRIES:
+                        self._audio_cache.pop(next(iter(self._audio_cache)))
+                    self._audio_cache[cache_key] = entry
+                    return entry
+            except Exception as exc:
+                logger.debug("Ringtone audio probe failed for %s: %s", path, exc)
+
+        raise FileNotFoundError(
+            "UniFi Protect liefert für diesen Ton keinen direkten Audio-Download – "
+            "nutze den 🔔-Button rechts am Ton, um ihn direkt über deinen Smart Chime anzuhören."
+        )
+
+    async def delete_ringtone(self, ringtone_ref: str, force: bool = False) -> dict[str, Any]:
+        """Delete a custom (non-default) ringtone directly from UniFi Protect."""
+        cfg = self._cfg()
+        if not (cfg.get("username") and cfg.get("password")):
+            raise ValueError("Zum Löschen von Protect-Tönen wird der lokale Protect-Benutzer benötigt.")
+
+        rt = self._find_cached_ringtone(ringtone_ref)
+        if not rt:
+            raise FileNotFoundError(f"Protect-Ton '{ringtone_ref}' nicht gefunden.")
+        if rt.get("is_default"):
+            raise ValueError("Standardtöne von UniFi Protect können nicht gelöscht werden.")
+
+        usage = self.store.find_ringtone_usage(rt)
+        in_use_parts: list[str] = []
+        if usage["chimes"]:
+            in_use_parts.append(f"Chimes: {', '.join(usage['chimes'])}")
+        if usage["doorbells"]:
+            in_use_parts.append(f"Türklingeln: {', '.join(usage['doorbells'])}")
+        if usage["presets"]:
+            in_use_parts.append(f"Presets: {', '.join(usage['presets'])}")
+
+        if in_use_parts and not force:
+            raise ValueError(
+                f"Ton '{rt['name']}' wird noch verwendet ({' | '.join(in_use_parts)}). "
+                "Bitte zuerst wechseln oder Löschen ausdrücklich bestätigen."
+            )
+
+        candidates: list[str] = []
+        boot_id = rt.get("bootstrap_ringtone_id")
+        chime_fname = rt.get("chime_file_name")
+        chime_id = rt.get("chime_ringtone_id")
+
+        if boot_id:
+            candidates.append(f"/proxy/protect/api/ringtones/{quote(str(boot_id), safe='')}")
+        if chime_fname:
+            candidates.append(
+                f"/proxy/protect/api/files/ringtones/{quote(str(chime_fname), safe='')}?ignoreFileExtension=true"
+            )
+        if chime_id and chime_id != chime_fname:
+            candidates.append(
+                f"/proxy/protect/api/files/ringtones/{quote(str(chime_id), safe='')}?ignoreFileExtension=true"
+            )
+
+        attempts: list[dict[str, Any]] = []
+        for path in candidates:
+            try:
+                resp = await self.local_request("DELETE", path, timeout=20.0)
+                attempts.append({"endpoint": path, "status": resp.status_code, "body": resp.text[:160]})
+                if resp.status_code < 400:
+                    all_ids = {str(x) for x in (rt.get("all_ids") or [])}
+                    for key in ("id", "chime_ringtone_id", "doorbell_ringtone_id", "bootstrap_ringtone_id"):
+                        if rt.get(key):
+                            all_ids.add(str(rt[key]))
+                    self._audio_cache.pop(str(rt.get("id") or ""), None)
+                    self.store.clear_sound_protect_ref(all_ids)
+                    self.store.add_log("info", f"Eigener Ton '{rt['name']}' aus UniFi Protect gelöscht")
+                    return {
+                        "deleted": True,
+                        "name": rt["name"],
+                        "endpoint": path,
+                        "usage": usage,
+                    }
+            except Exception as exc:
+                attempts.append({"endpoint": path, "error": str(exc)})
+
+        raise RuntimeError(
+            f"Ton '{rt['name']}' konnte nicht über die Protect-API gelöscht werden "
+            f"(Versuche: {attempts}). Bitte direkt in UniFi Protect unter Einstellungen → System → Audiodateien löschen."
+        )
 
     # --- Sanitized Live API Diagnostics ---
 

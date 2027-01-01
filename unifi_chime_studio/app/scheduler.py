@@ -210,6 +210,49 @@ class PresetScheduler:
 
         return None, None
 
+    def simulate(self, target_dt: datetime) -> dict[str, Any]:
+        """Dry-run schedule evaluation for an arbitrary date/time without modifying Protect or state."""
+        schedules = self.store.list_schedules()
+        matching = [sc for sc in schedules if schedule_matches_now(sc, target_dt)]
+        matching.sort(key=lambda s: (-int(s.get("priority", 10)), str(s.get("name", ""))))
+
+        winning_schedule: dict[str, Any] | None = None
+        target_preset: dict[str, Any] | None = None
+        valid_matches: list[dict[str, Any]] = []
+
+        for sc in matching:
+            preset = self.store.get_preset(sc.get("preset_id") or "")
+            if not preset:
+                continue
+            valid_matches.append(
+                {
+                    "id": sc.get("id"),
+                    "name": sc.get("name"),
+                    "priority": int(sc.get("priority", 10)),
+                    "preset_id": preset.get("id"),
+                    "preset_name": preset.get("name"),
+                    "preset_icon": preset.get("icon") or "🎵",
+                }
+            )
+            if winning_schedule is None:
+                winning_schedule = sc
+                target_preset = preset
+
+        if target_preset is None:
+            for preset in self.store.list_presets():
+                if preset.get("is_default"):
+                    target_preset = preset
+                    break
+
+        return {
+            "timestamp": target_dt.isoformat(),
+            "weekday": target_dt.weekday(),
+            "winning_schedule": winning_schedule,
+            "target_preset": target_preset,
+            "is_default_fallback": winning_schedule is None and target_preset is not None,
+            "matching_schedules": valid_matches,
+        }
+
     @staticmethod
     def schedule_key(schedule: dict[str, Any] | None, preset: dict[str, Any] | None) -> str:
         if schedule and schedule.get("id"):

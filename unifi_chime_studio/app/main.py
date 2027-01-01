@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 
@@ -167,6 +169,16 @@ class SchedulePayload(BaseModel):
         return self
 
 
+class SimulateScheduleRequest(BaseModel):
+    timestamp: str = Field(min_length=10, max_length=40)
+
+
+class BackupImportPayload(BaseModel):
+    presets: list[PresetPayload] = Field(default_factory=list)
+    schedules: list[SchedulePayload] = Field(default_factory=list)
+    mode: Literal["merge", "replace"] = "merge"
+
+
 def create_app(data_dir: Path | None = None) -> FastAPI:
     store = ConfigStore(data_dir=data_dir)
     protect = UniFiProtectClient(store)
@@ -224,6 +236,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             "mqtt": mqtt_bridge.status,
             "devices": state.get("devices_cache") or {"chimes": [], "doorbells": []},
             "ringtones": state.get("ringtone_cache") or [],
+            "protect_slots": store.get_protect_slot_stats(),
+            "storage": store.get_storage_stats(),
             "sounds": state.get("sounds") or [],
             "presets": state.get("presets") or [],
             "schedules": state.get("schedules") or [],
@@ -272,6 +286,34 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     async def protect_diagnostics() -> dict[str, Any]:
         try:
             return await protect.run_diagnostics()
+        except Exception as exc:
+            raise _map_http_error(exc) from exc
+
+    @app.get("/api/protect/ringtones/{ringtone_id}/stream")
+    async def stream_protect_ringtone(ringtone_id: str) -> Response:
+        try:
+            audio_bytes, media_type, filename = await protect.fetch_ringtone_audio(ringtone_id)
+            return Response(
+                content=audio_bytes,
+                media_type=media_type,
+                headers={
+                    "Content-Disposition": f'inline; filename="{filename}"',
+                    "Cache-Control": "private, max-age=300",
+                },
+            )
+        except Exception as exc:
+            raise _map_http_error(exc) from exc
+
+    @app.delete("/api/protect/ringtones/{ringtone_id}")
+    async def delete_protect_ringtone(
+        ringtone_id: str,
+        force: Annotated[bool, Query()] = False,
+    ) -> dict[str, Any]:
+        try:
+            res = await protect.delete_ringtone(ringtone_id, force=force)
+            await protect.discover()
+            await mqtt_bridge.publish_discovery_and_state()
+            return res
         except Exception as exc:
             raise _map_http_error(exc) from exc
 
@@ -474,6 +516,47 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 await protect.discover()
             await mqtt_bridge.publish_discovery_and_state()
             return res
+        except Exception as exc:
+            raise _map_http_error(exc) from exc
+
+    @app.post("/api/schedules/simulate")
+    async def simulate_schedules(body: SimulateScheduleRequest) -> dict[str, Any]:
+        try:
+            raw_ts = body.timestamp.strip().replace("Z", "+00:00")
+            target_dt = datetime.fromisoformat(raw_ts)
+            return scheduler.simulate(target_dt)
+        except Exception as exc:
+            raise _map_http_error(ValueError(f"Ungültiges Datum/Uhrzeit-Format: {exc}")) from exc
+
+    # --- Preset & Schedule Backup Export / Import (no credentials!) ---
+
+    @app.get("/api/backup/export")
+    async def export_backup() -> Response:
+        data = store.export_presets_and_schedules()
+        payload = {
+            "format": "unifi-chime-studio-backup",
+            "schema_version": 1,
+            "app_version": APP_VERSION,
+            "exported_at": datetime.now(UTC).isoformat(),
+            "presets": data["presets"],
+            "schedules": data["schedules"],
+        }
+        return Response(
+            content=json.dumps(payload, indent=2, ensure_ascii=False),
+            media_type="application/json",
+            headers={"Content-Disposition": 'attachment; filename="unifi-chime-studio-backup.json"'},
+        )
+
+    @app.post("/api/backup/import")
+    async def import_backup(body: BackupImportPayload) -> dict[str, Any]:
+        try:
+            result = store.import_presets_and_schedules(
+                presets=[p.model_dump() for p in body.presets],
+                schedules=[s.model_dump() for s in body.schedules],
+                mode=body.mode,
+            )
+            await mqtt_bridge.publish_discovery_and_state()
+            return result
         except Exception as exc:
             raise _map_http_error(exc) from exc
 

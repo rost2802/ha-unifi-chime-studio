@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import shutil
 import threading
 import uuid
 from datetime import UTC, datetime
@@ -177,6 +178,9 @@ class ConfigStore:
                     if not (1 <= port <= 65535):
                         raise ValueError("MQTT Port muss zwischen 1 und 65535 liegen.")
                     self._settings[key] = port
+                elif key == "language":
+                    lang = str(value or "de").strip().lower()
+                    self._settings[key] = "en" if lang == "en" else "de"
                 else:
                     self._settings[key] = value
             self._atomic_write(self.settings_file, self._settings, mode=0o600)
@@ -408,3 +412,220 @@ class ConfigStore:
     def list_logs(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._lock:
             return copy.deepcopy(self._state.get("logs", [])[:limit])
+
+    # --- Storage & Protect slot metrics ---
+
+    @staticmethod
+    def _dir_bytes(directory: Path) -> int:
+        total = 0
+        if not directory.exists():
+            return 0
+        for entry in directory.iterdir():
+            if entry.is_file():
+                try:
+                    total += entry.stat().st_size
+                except OSError:
+                    pass
+        return total
+
+    def get_storage_stats(self) -> dict[str, Any]:
+        """Compute Home Assistant /data disk usage and Chime Studio app footprint."""
+        with self._lock:
+            sound_count = len(self._state.get("sounds", []))
+
+        usage = shutil.disk_usage(self.data_dir)
+        raw_bytes = self._dir_bytes(self.raw_audio_dir)
+        export_bytes = self._dir_bytes(self.export_audio_dir)
+        config_bytes = 0
+        for meta_file in (self.settings_file, self.state_file):
+            if meta_file.exists():
+                try:
+                    config_bytes += meta_file.stat().st_size
+                except OSError:
+                    pass
+
+        app_total = raw_bytes + export_bytes + config_bytes
+        used_pct = round((usage.used / usage.total) * 100.0, 1) if usage.total > 0 else 0.0
+        status = "critical" if used_pct >= 90.0 else ("warn" if used_pct >= 75.0 else "ok")
+
+        return {
+            "data_dir": str(self.data_dir),
+            "disk_total_bytes": usage.total,
+            "disk_used_bytes": usage.used,
+            "disk_free_bytes": usage.free,
+            "disk_used_percent": used_pct,
+            "app_total_bytes": app_total,
+            "raw_audio_bytes": raw_bytes,
+            "export_mp3_bytes": export_bytes,
+            "config_state_bytes": config_bytes,
+            "sound_count": sound_count,
+            "status": status,
+        }
+
+    def get_protect_slot_stats(self, max_slots: int = 10) -> dict[str, Any]:
+        """Summarize UniFi Protect ringtone slot occupancy (Smart Chime limit: 10 slots)."""
+        with self._lock:
+            ringtones = list(self._state.get("ringtone_cache") or [])
+
+        total = len(ringtones)
+        default_count = sum(1 for r in ringtones if r.get("is_default"))
+        custom_count = total - default_count
+        effective_max = max(max_slots, total)
+        free_slots = max(0, effective_max - total)
+        status = "full" if total >= max_slots else ("warn" if total >= max_slots - 2 else "ok")
+
+        return {
+            "total": total,
+            "default_count": default_count,
+            "custom_count": custom_count,
+            "max_slots": effective_max,
+            "recommended_max": max_slots,
+            "free_slots": free_slots,
+            "is_full": total >= max_slots,
+            "status": status,
+        }
+
+    def find_ringtone_usage(self, ringtone: dict[str, Any]) -> dict[str, list[str]]:
+        """Check whether a Protect ringtone is referenced by active devices or saved presets."""
+        candidate_ids: set[str] = set()
+        for key in ("id", "chime_ringtone_id", "doorbell_ringtone_id", "bootstrap_ringtone_id"):
+            val = ringtone.get(key)
+            if val:
+                candidate_ids.add(str(val))
+        for aid in ringtone.get("all_ids") or []:
+            if aid:
+                candidate_ids.add(str(aid))
+
+        used_chimes: list[str] = []
+        used_doorbells: list[str] = []
+        used_presets: list[str] = []
+
+        with self._lock:
+            devices = self._state.get("devices_cache") or {}
+            for ch in devices.get("chimes") or []:
+                for rs in ch.get("ring_settings") or []:
+                    if str(rs.get("ringtoneId") or "") in candidate_ids:
+                        used_chimes.append(str(ch.get("name") or ch.get("id")))
+                        break
+            for db in devices.get("doorbells") or []:
+                tc = db.get("tone_control") or {}
+                if str(tc.get("current_ringtone_id") or "") in candidate_ids:
+                    used_doorbells.append(str(db.get("name") or db.get("id")))
+            for preset in self._state.get("presets") or []:
+                matched = any(
+                    str(c.get("ringtone_id") or "") in candidate_ids for c in (preset.get("chimes") or [])
+                ) or any(
+                    str(d.get("ringtone_id") or "") in candidate_ids for d in (preset.get("doorbells") or [])
+                )
+                if matched:
+                    used_presets.append(str(preset.get("name") or preset.get("id")))
+
+        return {
+            "chimes": sorted(set(used_chimes)),
+            "doorbells": sorted(set(used_doorbells)),
+            "presets": sorted(set(used_presets)),
+        }
+
+    def clear_sound_protect_ref(self, candidate_ids: set[str]) -> None:
+        """Remove stale protect_ringtone_id markers from local library sounds after Protect deletion."""
+        with self._lock:
+            changed = False
+            for sound in self._state.get("sounds", []):
+                if str(sound.get("protect_ringtone_id") or "") in candidate_ids:
+                    sound["protect_ringtone_id"] = None
+                    changed = True
+            if changed:
+                self._save_state()
+
+    # --- Preset & Schedule Backup Export / Import (strictly credential-free) ---
+
+    def export_presets_and_schedules(self) -> dict[str, Any]:
+        """Return a credential-free snapshot of presets and schedules."""
+        with self._lock:
+            return {
+                "presets": copy.deepcopy(self._state.get("presets", [])),
+                "schedules": copy.deepcopy(self._state.get("schedules", [])),
+            }
+
+    def import_presets_and_schedules(
+        self,
+        presets: list[dict[str, Any]],
+        schedules: list[dict[str, Any]],
+        mode: str = "merge",
+    ) -> dict[str, int]:
+        """Import presets & schedules in 'merge' or 'replace' mode while preserving referential integrity."""
+        with self._lock:
+            if mode == "replace":
+                self._state["presets"] = []
+                self._state["schedules"] = []
+                self._state["active_preset_id"] = None
+                self._state["active_schedule_id"] = None
+                self._state["manual_override"] = False
+                self._state["last_schedule_key"] = None
+
+            now_iso = datetime.now(UTC).isoformat()
+            existing_presets = self._state.setdefault("presets", [])
+            preset_id_map: dict[str, str] = {}
+            imported_presets = 0
+
+            for raw_p in presets:
+                item = copy.deepcopy(raw_p)
+                orig_id = str(item.get("id") or "").strip()
+                pid = orig_id or str(uuid.uuid4())[:10]
+                item["id"] = pid
+                item["updated_at"] = now_iso
+                if orig_id:
+                    preset_id_map[orig_id] = pid
+
+                if item.get("is_default"):
+                    for ex in existing_presets:
+                        if ex.get("id") != pid and ex.get("is_default"):
+                            ex["is_default"] = False
+
+                replaced = False
+                for idx, ex in enumerate(existing_presets):
+                    if ex.get("id") == pid:
+                        existing_presets[idx] = item
+                        replaced = True
+                        break
+                if not replaced:
+                    existing_presets.append(item)
+                imported_presets += 1
+
+            valid_preset_ids = {str(p.get("id")) for p in existing_presets if p.get("id")}
+            existing_schedules = self._state.setdefault("schedules", [])
+            imported_schedules = 0
+            skipped_schedules = 0
+
+            for raw_s in schedules:
+                item = copy.deepcopy(raw_s)
+                target_pid = preset_id_map.get(str(item.get("preset_id") or ""), str(item.get("preset_id") or ""))
+                if target_pid not in valid_preset_ids:
+                    skipped_schedules += 1
+                    continue
+                item["preset_id"] = target_pid
+                sid = str(item.get("id") or "").strip() or str(uuid.uuid4())[:10]
+                item["id"] = sid
+                item.setdefault("enabled", True)
+                item.setdefault("priority", 10)
+
+                replaced = False
+                for idx, ex in enumerate(existing_schedules):
+                    if ex.get("id") == sid:
+                        existing_schedules[idx] = item
+                        replaced = True
+                        break
+                if not replaced:
+                    existing_schedules.append(item)
+                imported_schedules += 1
+
+            self._save_state()
+            self.add_log(
+                "info",
+                f"Backup importiert ({imported_presets} Presets, {imported_schedules} Zeitpläne, Modus: {mode})",
+            )
+            return {
+                "imported_presets": imported_presets,
+                "imported_schedules": imported_schedules,
+                "skipped_schedules": skipped_schedules,
+            }

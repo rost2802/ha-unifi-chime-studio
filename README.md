@@ -42,8 +42,10 @@
   - **Interaktiver Wellenform-Editor im Browser:** Start/Ende direkt in der Wellenform ziehen, Fade-In/Fade-Out, Lautstärke (`dB`), EBU-R128-Normalisierung und Live-Vorschau des Ausschnitts.
   - **Protect-konformer Export & Upload:** Automatische `ffmpeg`-Konvertierung in Mono-MP3 (`44.1 kHz`, automatisch `< 1 MB`), **1-Klick-Download** und **Direkt-Upload** nach UniFi Protect.
 - **Presets & automatischer Saison-Zeitplan:**
-  - Kombiniere Chime-Ton + Türklingel-Ton + Lautstärken zu Presets (z. B. *Standard*, *Weihnachten*, *Halloween*, *Nachtruhe*).
-  - Jährlich wiederkehrende Datumsbereiche (auch jahresübergreifend wie `12-31`–`01-01`), Uhrzeitfenster (auch über Mitternacht wie `22:00`–`07:00`) und Prioritäten.
+  - Kombiniere Chime-Ton + Türklingel-Ton + Lautstärken zu Presets (inkl. **1-Klick-Snapshot** des aktuellen Protect-Stands und **JSON-Backup Export/Import** ohne Zugangsdaten).
+  - Jährlich wiederkehrende Datumsbereiche (auch jahresübergreifend wie `12-31`–`01-01`), **Wochentage (`Mo–So`)**, Uhrzeitfenster (auch über Mitternacht wie `22:00`–`07:00`), Prioritäten sowie ein **🔮 Zeitplan-Simulator (Trockentest)**.
+- **Zweisprachige Weboberfläche (`DE / EN`):**
+  - Direkter Sprachumschalter in der Topbar und in den Einstellungen (inkl. kompletter In-App-Anleitung auf Deutsch & Englisch; Home-Assistant-MQTT-Entitätsnamen bleiben stabil).
 - **Home Assistant MQTT Discovery:**
   - Automatische Verbindung zum Home Assistant **Mosquitto broker** über den Supervisor-Dienst (`services: mqtt:want`) – keine manuelle MQTT-Konfiguration nötig.
   - Erstellt automatisch `select`-, `switch`-, `button`- und `sensor`-Entitäten für Dashboards und eigene HA-Automationen.
@@ -178,8 +180,10 @@ Im Tab **🏠 Geräte & Töne** siehst du alle automatisch erkannten Geräte:
 - **🚪 Türklingeln (z. B. G6 Entry):**
   - Klingelton direkt an der Türklingel (**EN:** `Doorbell Tone` / **DE Browser:** `Türklingelton` / **DE iOS-App:** `Besucherton`), Außen-Lautstärke (`0–100 %`) und Wiederholungen (`repeatTimes`) setzen.
   - **✓ Direkt in Protect setzen** aktualisiert `speakerSettings.ringtoneId`, `ringVolume` und `repeatTimes` direkt auf der Kamera in UniFi Protect.
-- **🎼 Verfügbare Töne in UniFi Protect:**
-  - Zeigt alle synchronisierten Töne inklusive Kompatibilitäts-Hinweis (`Chime + Türklingel`).
+- **🎼 Verfügbare Töne in UniFi Protect & Slot-Anzeige:**
+  - Grafischer **10-Slot-Balken** zeigt auf einen Blick, wie viele Plätze auf deinem Smart Chime durch Standardtöne und eigene Töne belegt bzw. noch frei sind.
+  - Jeder Ton lässt sich direkt über **`▶` im Browser vorhören**, per **`🔔` kurz auf dem Smart Chime testen** und (bei eigenen Tönen) per **`🗑` direkt aus UniFi Protect löschen**.
+  - Im Sound-Studio sowie unter *Einstellungen & Diagnose* zeigt ein zusätzlicher **Speicherbalken** den freien Speicher auf der Home-Assistant-Datendisk (`/data`) und die eigene App-Belegung an.
 
 ### Technischer Hintergrund: Warum Dual-IDs (`.mp3` & `.ogg`)?
 In **UniFi Protect 6.x / 7.x** speichert die Konsole unter `/proxy/protect/api/files/ringtones` für jeden Klingelton zwei getrennte Dateien:
@@ -223,10 +227,11 @@ Im Tab **📅 Presets & Zeitpläne** steuerst du den vollautomatischen Saisonwec
 - *Hinweis:* Beim bloßen Speichern eines Presets wird auf der UniFi-Konsole noch nichts umgestellt – erst durch **▶ Aktivieren**, einen aktiven **Zeitplan** oder eine **HA-Automation via MQTT**.
 
 ### 2. Zeitpläne erstellen
-- Nutze die **Schnellvorlagen** (*Weihnachten `12-01`–`12-26`*, *Halloween `10-31`*, *Silvester `12-31`–`01-01`*, *Nachtruhe `22:00`–`07:00`*) oder klicke auf **+ Neuer Zeitplan**.
+- Nutze die **Schnellvorlagen** (*Weihnachten `12-01`–`12-26`*, *Halloween `10-31`*, *Silvester `12-31`–`01-01`*, *Nachtruhe `22:00`–`07:00`*, *Wochenende leise*) oder klicke auf **+ Neuer Zeitplan**.
 - **Jährlich wiederkehrend (`MM-TT`):** z. B. `12-01` bis `12-26` gilt jedes Jahr automatisch. Jahreswechsel wie `12-30` bis `01-02` werden korrekt unterstützt.
-- **Uhrzeitfenster:** Optional kombinierbar, auch über Mitternacht (z. B. `22:00` bis `07:00`).
-- **Priorität:** Überschneiden sich zwei Zeitpläne (z. B. *Weihnachten* Priorität `20` und *Nachtruhe* Priorität `50`), gewinnt immer die **höhere Priorität**.
+- **Wochentage (`Mo–So`) & Uhrzeitfenster:** Optional kombinierbar, auch über Mitternacht (z. B. `Sa/So 22:00` bis `09:00`).
+- **Priorität & Simulator:** Überschneiden sich zwei Zeitpläne (z. B. *Weihnachten* Priorität `20` und *Nachtruhe* Priorität `50`), gewinnt immer die **höhere Priorität**. Mit dem **🔮 Zeitplan-Simulator** kannst du jedes beliebige Datum trocken vorab prüfen.
+- **JSON Backup Export/Import:** Sichere deine Presets & Zeitpläne per **⬇ Backup** (garantiert ohne API-Keys oder Passwörter) und importiere sie jederzeit wieder.
 - Der Hintergrund-Scheduler prüft jede Minute automatisch und schaltet nur dann um, wenn sich das Ziel-Preset geändert hat.
 
 ---

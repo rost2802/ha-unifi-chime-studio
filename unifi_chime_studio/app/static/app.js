@@ -1,10 +1,12 @@
-/* UniFi Chime Studio - Ingress-safe SPA (relative URLs only) */
+/* UniFi Chime Studio - Ingress-safe SPA (relative URLs only, DE/EN i18n) */
 
 const state = {
+  lang: "de",
   overview: null,
   settingsDirty: false,
   quickPlayBtn: null,
   quickPlayOriginalText: "",
+  quickPlayObjectUrl: null,
   editor: {
     sound: null,
     audioCtx: null,
@@ -20,6 +22,65 @@ const state = {
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
+/* ---------------- Internationalization (DE / EN) ---------------- */
+
+function getDict() {
+  const catalog = window.UCS_I18N || {};
+  return catalog[state.lang] || catalog.de || {};
+}
+
+function t(key, vars = {}) {
+  const dict = getDict();
+  const fallback = (window.UCS_I18N && window.UCS_I18N.de) || {};
+  let val = dict[key] !== undefined ? dict[key] : fallback[key];
+  if (val === undefined) return key;
+  if (typeof val !== "string") return val;
+  return val.replace(/\{(\w+)\}/g, (_m, k) => (vars[k] !== undefined ? String(vars[k]) : `{${k}}`));
+}
+
+function applyLanguage(lang, persist = false) {
+  const normalized = lang === "en" ? "en" : "de";
+  state.lang = normalized;
+  document.documentElement.lang = normalized;
+  try {
+    localStorage.setItem("ucs_lang", normalized);
+  } catch {}
+
+  $$(".lang-btn").forEach((b) => b.classList.toggle("active", b.dataset.lang === normalized));
+  const langSelect = $("#cfg-language");
+  if (langSelect) langSelect.value = normalized;
+
+  $$("[data-i18n]").forEach((el) => {
+    const key = el.dataset.i18n;
+    if (key) el.textContent = t(key);
+  });
+  $$("[data-i18n-ph]").forEach((el) => {
+    const key = el.dataset.i18nPh;
+    if (key) el.placeholder = t(key);
+  });
+  $$("[data-i18n-title]").forEach((el) => {
+    const key = el.dataset.i18nTitle;
+    if (key) el.title = t(key);
+  });
+
+  const guideEl = $("#guide-content");
+  if (guideEl) guideEl.innerHTML = t("guide_html");
+
+  if (state.overview) {
+    renderAll(false);
+  }
+
+  if (persist) {
+    apiFetch("api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ language: normalized }),
+    }).catch(() => {});
+  }
+}
+
+/* ---------------- Formatting & Helpers ---------------- */
+
 function esc(str) {
   return String(str ?? "")
     .replace(/&/g, "&amp;")
@@ -32,13 +93,14 @@ function fmtSize(bytes) {
   if (!bytes && bytes !== 0) return "–";
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 function fmtTime(iso) {
   if (!iso) return "";
   try {
-    return new Date(iso).toLocaleString("de-DE", {
+    return new Date(iso).toLocaleString(state.lang === "en" ? "en-US" : "de-DE", {
       day: "2-digit",
       month: "2-digit",
       hour: "2-digit",
@@ -47,6 +109,16 @@ function fmtTime(iso) {
   } catch {
     return iso;
   }
+}
+
+function formatWeekdays(weekdays) {
+  if (!Array.isArray(weekdays) || !weekdays.length) return "";
+  const names = t("weekdays_short");
+  const sorted = [...new Set(weekdays.map((d) => Number(d)).filter((d) => d >= 0 && d <= 6))].sort((a, b) => a - b);
+  if (!sorted.length || sorted.length === 7) return "";
+  if (sorted.join(",") === "0,1,2,3,4") return `${names[0]}–${names[4]}`;
+  if (sorted.join(",") === "5,6") return `${names[5]}, ${names[6]}`;
+  return sorted.map((d) => names[d]).join(", ");
 }
 
 function toast(msg, type = "info", duration = 4200) {
@@ -105,8 +177,14 @@ function stopQuickAudio() {
     audio.pause();
     audio.currentTime = 0;
   }
+  if (state.quickPlayObjectUrl) {
+    URL.revokeObjectURL(state.quickPlayObjectUrl);
+    state.quickPlayObjectUrl = null;
+  }
   if (state.quickPlayBtn) {
     state.quickPlayBtn.textContent = state.quickPlayOriginalText;
+    const card = state.quickPlayBtn.closest(".tone-card");
+    if (card) card.classList.remove("playing");
     state.quickPlayBtn = null;
     state.quickPlayOriginalText = "";
   }
@@ -115,7 +193,6 @@ function stopQuickAudio() {
 function toggleQuickAudio(btn, srcUrl) {
   const audio = $("#quick-audio-player");
   if (!audio) return;
-  // Clicking the currently playing button stops playback
   if (state.quickPlayBtn === btn && !audio.paused) {
     stopQuickAudio();
     return;
@@ -124,12 +201,59 @@ function toggleQuickAudio(btn, srcUrl) {
   stopQuickAudio();
   state.quickPlayBtn = btn;
   state.quickPlayOriginalText = btn.textContent;
-  btn.textContent = btn.classList.contains("btn-preview-url") ? "⏹" : "⏹ Stop";
+  const isCompactBtn = btn.classList.contains("btn-preview-url") || btn.classList.contains("btn-play-protect-tone");
+  btn.textContent = isCompactBtn ? "⏹" : t("btn_stop");
+  const card = btn.closest(".tone-card");
+  if (card) card.classList.add("playing");
   audio.src = srcUrl;
   audio.play().catch(() => {
     stopQuickAudio();
-    toast("Browser konnte Vorschau nicht abspielen.", "warning");
+    toast(t("toast_audio_preview_fail"), "warning");
   });
+}
+
+async function toggleProtectToneAudio(btn, ringtoneId) {
+  const audio = $("#quick-audio-player");
+  if (!audio) return;
+  if (state.quickPlayBtn === btn && !audio.paused) {
+    stopQuickAudio();
+    return;
+  }
+  stopEditorAudio();
+  stopQuickAudio();
+
+  await withBusyButton(btn, "…", async () => {
+    const resp = await fetch(`api/protect/ringtones/${encodeURIComponent(ringtoneId)}/stream`);
+    if (!resp.ok) {
+      let detail = `HTTP ${resp.status}`;
+      try {
+        const ct = resp.headers.get("content-type") || "";
+        if (ct.includes("application/json")) {
+          const j = await resp.json();
+          if (j && j.detail) detail = j.detail;
+        }
+      } catch {}
+      toast(detail, "warning", 6500);
+      return;
+    }
+    const blob = await resp.blob();
+    const objUrl = URL.createObjectURL(blob);
+    state.quickPlayObjectUrl = objUrl;
+    state.quickPlayBtn = btn;
+    state.quickPlayOriginalText = "▶";
+    const card = btn.closest(".tone-card");
+    if (card) card.classList.add("playing");
+    audio.src = objUrl;
+    try {
+      await audio.play();
+    } catch {
+      stopQuickAudio();
+      toast(t("toast_protect_preview_fail"), "warning");
+    }
+  });
+  if (state.quickPlayBtn === btn && !audio.paused) {
+    btn.textContent = "⏹";
+  }
 }
 
 /* ---------------- Tabs & Modals ---------------- */
@@ -161,9 +285,13 @@ function closeAllOpenModals() {
 async function loadOverview(forceSettingsRender = false) {
   try {
     state.overview = await apiFetch("api/overview");
+    const serverLang = state.overview && state.overview.settings && state.overview.settings.language;
+    if (forceSettingsRender && serverLang && serverLang !== state.lang) {
+      applyLanguage(serverLang, false);
+    }
     renderAll(forceSettingsRender);
   } catch (err) {
-    toast(`Laden fehlgeschlagen: ${err.message}`, "error");
+    toast(t("toast_load_failed", { msg: err.message }), "error");
   }
 }
 
@@ -180,40 +308,143 @@ function renderAll(forceSettingsRender = false) {
   const protectBadge = $("#badge-protect");
   if (!cfg.protect_host) {
     protectBadge.className = "status-pill warn";
-    protectBadge.textContent = "Protect: Einrichtung offen";
+    protectBadge.textContent = t("badge_protect_setup");
     $("#setup-banner").classList.remove("hidden");
   } else if (chimes.length || doorbells.length) {
     protectBadge.className = "status-pill ok";
-    protectBadge.textContent = `Protect: ${chimes.length} Chime · ${doorbells.length} Klingel`;
+    protectBadge.textContent = t("badge_protect_counts", { chimes: chimes.length, doorbells: doorbells.length });
     $("#setup-banner").classList.add("hidden");
   } else {
     protectBadge.className = "status-pill neutral";
-    protectBadge.textContent = "Protect: Bereit zum Sync";
+    protectBadge.textContent = t("badge_protect_ready");
     $("#setup-banner").classList.add("hidden");
   }
 
   const mqttBadge = $("#badge-mqtt");
   if (!ov.mqtt || !ov.mqtt.enabled) {
     mqttBadge.className = "status-pill neutral";
-    mqttBadge.textContent = "MQTT: Aus";
+    mqttBadge.textContent = t("badge_mqtt_off");
   } else if (ov.mqtt.connected) {
     mqttBadge.className = "status-pill ok";
-    mqttBadge.textContent = "MQTT: Verbunden";
+    mqttBadge.textContent = t("badge_mqtt_connected");
     mqttBadge.title = ov.mqtt.broker || "";
   } else {
     mqttBadge.className = "status-pill warn";
-    mqttBadge.textContent = "MQTT: Getrennt";
+    mqttBadge.textContent = t("badge_mqtt_disconnected");
     mqttBadge.title = ov.mqtt.last_error || ov.mqtt.broker || "";
   }
 
   renderDevices(chimes, doorbells, ringtones, ov);
-  renderSounds(ov.sounds || []);
+  renderSounds(ov.sounds || [], ov.protect_slots, ov.storage);
   renderPresetsAndSchedules(ov);
   if (forceSettingsRender || !state.settingsDirty) {
     renderSettingsForm(cfg);
   }
+  renderStorageDetail(ov.storage);
   renderLogs(ov.logs || []);
 }
+
+/* ---------------- Visual Meters (Protect Slots & HA Storage) ---------------- */
+
+function renderProtectSlotsHtml(slots) {
+  if (!slots) {
+    return `<div class="muted small">${esc(t("slots_not_synced"))}</div>`;
+  }
+  const total = Number(slots.total || 0);
+  const defCount = Number(slots.default_count || 0);
+  const customCount = Number(slots.custom_count || 0);
+  const maxSlots = Math.max(10, Number(slots.max_slots || 10));
+  const freeSlots = Math.max(0, maxSlots - total);
+  const status = slots.status || "ok";
+
+  const tagClass = status === "full" ? "tag danger" : status === "warn" ? "tag warn" : "tag";
+  const tagText = status === "full"
+    ? t("slots_full", { total, max: maxSlots })
+    : t("slots_free_badge", { free: freeSlots, total, max: maxSlots });
+  const customToneClass = status === "full" ? "full" : status === "warn" ? "warn" : "";
+
+  const segments = [];
+  for (let i = 0; i < maxSlots; i++) {
+    if (i < defCount) {
+      segments.push(`<span class="slot-seg default" title="${esc(t("slots_seg_default", { i: i + 1, max: maxSlots }))}"></span>`);
+    } else if (i < total) {
+      segments.push(`<span class="slot-seg custom ${customToneClass}" title="${esc(t("slots_seg_custom", { i: i + 1, max: maxSlots }))}"></span>`);
+    } else {
+      segments.push(`<span class="slot-seg" title="${esc(t("slots_seg_free", { i: i + 1, max: maxSlots }))}"></span>`);
+    }
+  }
+
+  return `
+    <div class="meter-head">
+      <strong>${esc(t("slots_title"))}</strong>
+      <span class="${tagClass}">${esc(tagText)}</span>
+    </div>
+    <div class="slot-bar" style="--slot-count: ${maxSlots}">
+      ${segments.join("")}
+    </div>
+    <div class="slot-legend">
+      <span class="legend-item"><span class="legend-dot default"></span>${esc(t("slots_legend_default"))} <strong>${defCount}</strong></span>
+      <span class="legend-item"><span class="legend-dot ${customToneClass || "custom"}"></span>${esc(t("slots_legend_custom"))} <strong>${customCount}</strong></span>
+      <span class="legend-item"><span class="legend-dot"></span>${esc(t("slots_legend_free"))} <strong>${freeSlots}</strong></span>
+    </div>
+  `;
+}
+
+function renderStorageMeterHtml(storage, detailed = false) {
+  if (!storage) {
+    return `<div class="muted small">${esc(t("storage_unavailable"))}</div>`;
+  }
+  const pct = Math.max(0, Math.min(100, Number(storage.disk_used_percent || 0)));
+  const st = storage.status || "ok";
+  const fillClass = st === "critical" ? "critical" : st === "warn" ? "warn" : "";
+  const tagClass = st === "critical" ? "tag danger" : st === "warn" ? "tag warn" : "tag";
+
+  const breakdownHtml = detailed
+    ? `
+      <div class="storage-breakdown">
+        <div class="storage-stat">
+          <span>${esc(t("storage_stat_app", { count: storage.sound_count || 0 }))}</span>
+          <strong>${fmtSize(storage.app_total_bytes)}</strong>
+        </div>
+        <div class="storage-stat">
+          <span>${esc(t("storage_stat_raw"))}</span>
+          <strong>${fmtSize(storage.raw_audio_bytes)}</strong>
+        </div>
+        <div class="storage-stat">
+          <span>${esc(t("storage_stat_exports"))}</span>
+          <strong>${fmtSize(storage.export_mp3_bytes)}</strong>
+        </div>
+        <div class="storage-stat">
+          <span>${esc(t("storage_stat_config"))}</span>
+          <strong>${fmtSize(storage.config_state_bytes)}</strong>
+        </div>
+      </div>
+    `
+    : "";
+
+  return `
+    <div class="meter-head">
+      <strong>${esc(t("storage_title"))} (<code>/data</code>)</strong>
+      <span class="${tagClass}">${esc(t("storage_free_badge", { free: fmtSize(storage.disk_free_bytes), pct: pct.toFixed(1) }))}</span>
+    </div>
+    <div class="disk-bar-track">
+      <div class="disk-bar-fill ${fillClass}" style="width: ${pct}%"></div>
+    </div>
+    <div class="slot-legend">
+      <span>${esc(t("storage_total"))} <strong>${fmtSize(storage.disk_total_bytes)}</strong></span>
+      <span>${esc(t("storage_used"))} <strong>${fmtSize(storage.disk_used_bytes)}</strong></span>
+      <span>${esc(t("storage_app"))} <strong>${fmtSize(storage.app_total_bytes)}</strong> (${esc(t("storage_sounds_count", { count: storage.sound_count || 0 }))})</span>
+    </div>
+    ${breakdownHtml}
+  `;
+}
+
+function renderStorageDetail(storage) {
+  const el = $("#settings-storage-card");
+  if (el) el.innerHTML = renderStorageMeterHtml(storage, true);
+}
+
+/* ---------------- Devices & Protect Tones ---------------- */
 
 function ringtoneMatchesId(rt, targetId) {
   if (!targetId) return false;
@@ -223,16 +454,16 @@ function ringtoneMatchesId(rt, targetId) {
 
 function ringtoneOptionsHtml(ringtones, selectedId, target = "chime") {
   if (!ringtones.length) {
-    return `<option value="${esc(selectedId || "")}">${esc(selectedId || "Keine Protect-Töne geladen")}</option>`;
+    return `<option value="${esc(selectedId || "")}">${esc(selectedId || t("tone_none_loaded"))}</option>`;
   }
   const hasSelected = ringtones.some((r) => ringtoneMatchesId(r, selectedId));
   let html = "";
   if (selectedId && !hasSelected) {
-    html += `<option value="${esc(selectedId)}" selected>Aktuell (${esc(selectedId.slice(0, 10))}…)</option>`;
+    html += `<option value="${esc(selectedId)}" selected>${esc(t("tone_current_unknown", { id: selectedId.slice(0, 10) }))}</option>`;
   }
   for (const rt of ringtones) {
     const val = target === "doorbell" ? (rt.doorbell_ringtone_id || rt.id) : (rt.chime_ringtone_id || rt.id);
-    const label = `${rt.name}${rt.is_default ? " (Standard)" : ""}`;
+    const label = `${rt.name}${rt.is_default ? t("tone_default_suffix") : ""}`;
     const isSel = ringtoneMatchesId(rt, selectedId);
     html += `<option value="${esc(val)}" ${isSel ? "selected" : ""}>${esc(label)}</option>`;
   }
@@ -240,25 +471,24 @@ function ringtoneOptionsHtml(ringtones, selectedId, target = "chime") {
 }
 
 function renderDevices(chimes, doorbells, ringtones, ov) {
-  // Active preset pill + direct "Zurück zu Zeitplan" button when manual override is active
   const activePreset = (ov.presets || []).find((p) => p.id === ov.active_preset_id);
   const activeSchedule = (ov.schedules || []).find((s) => s.id === ov.active_schedule_id);
   const modeSuffix = ov.manual_override
-    ? " (Manuell aktiv)"
+    ? t("active_preset_manual")
     : activeSchedule
       ? ` (${activeSchedule.name})`
       : "";
   const resumeBtn = ov.manual_override
-    ? `<button type="button" class="btn btn-secondary btn-sm btn-resume-schedule" title="Manuelle Überschreibung beenden und aktiven Zeitplan bzw. Standard anwenden">↺ Zurück zu Zeitplan</button>`
+    ? `<button type="button" class="btn btn-secondary btn-sm btn-resume-schedule" title="${esc(t("btn_resume_schedule_title"))}">${esc(t("btn_resume_schedule"))}</button>`
     : "";
   $("#active-preset-summary").innerHTML = activePreset
-    ? `<span class="status-pill ${ov.manual_override ? "warn" : "ok"}">${esc(activePreset.icon || "🎵")} Aktiv: ${esc(activePreset.name)}${esc(modeSuffix)}</span>${resumeBtn}`
-    : `<span class="status-pill neutral">Kein aktives Preset</span>${resumeBtn}`;
+    ? `<span class="status-pill ${ov.manual_override ? "warn" : "ok"}">${esc(activePreset.icon || "🎵")} ${esc(t("active_preset_label", { name: activePreset.name }))}${esc(modeSuffix)}</span>${resumeBtn}`
+    : `<span class="status-pill neutral">${esc(t("active_preset_none"))}</span>${resumeBtn}`;
 
   // Chimes
   const chimesGrid = $("#chimes-grid");
   if (!chimes.length) {
-    chimesGrid.innerHTML = `<div class="empty-state">Noch keine Smart Chimes erkannt. Klicke oben auf <strong>Mit Protect synchronisieren</strong>.</div>`;
+    chimesGrid.innerHTML = `<div class="empty-state">${t("chimes_empty")}</div>`;
   } else {
     chimesGrid.innerHTML = chimes
       .map((ch) => {
@@ -278,22 +508,22 @@ function renderDevices(chimes, doorbells, ringtones, ov) {
             </div>
             <div class="stack">
               <label class="field">
-                <span>Klingelton in UniFi Protect</span>
+                <span>${esc(t("chime_tone_label"))}</span>
                 <select class="chime-tone-select">${ringtoneOptionsHtml(ringtones, curTone)}</select>
               </label>
               <div class="row-2">
                 <label class="field">
-                  <span>Lautstärke: <strong class="chime-vol-val">${curVol}%</strong></span>
+                  <span>${esc(t("volume_label"))} <strong class="chime-vol-val">${curVol}%</strong></span>
                   <input type="range" class="chime-vol-range" min="0" max="100" value="${curVol}" />
                 </label>
                 <label class="field">
-                  <span>Wiederholungen</span>
+                  <span>${esc(t("repeats_label"))}</span>
                   <input type="number" class="chime-repeat-input" min="1" max="10" value="${curRep}" />
                 </label>
               </div>
               <div class="btn-row">
-                <button class="btn btn-primary btn-sm btn-apply-chime" data-chime-id="${esc(ch.id)}" data-camera-id="${esc(camId)}">✓ Ton übernehmen</button>
-                <button class="btn btn-secondary btn-sm btn-test-chime" data-chime-id="${esc(ch.id)}">🔔 Testen</button>
+                <button class="btn btn-primary btn-sm btn-apply-chime" data-chime-id="${esc(ch.id)}" data-camera-id="${esc(camId)}">${esc(t("btn_apply_chime"))}</button>
+                <button class="btn btn-secondary btn-sm btn-test-chime" data-chime-id="${esc(ch.id)}">${esc(t("btn_test_chime"))}</button>
               </div>
             </div>
           </div>
@@ -302,18 +532,18 @@ function renderDevices(chimes, doorbells, ringtones, ov) {
       .join("");
   }
 
-  // Doorbells (G6 Entry etc.)
+  // Doorbells
   const dbGrid = $("#doorbells-grid");
   if (!doorbells.length) {
-    dbGrid.innerHTML = `<div class="empty-state">Noch keine UniFi Türklingel (z. B. G6 Entry) synchronisiert.</div>`;
+    dbGrid.innerHTML = `<div class="empty-state">${esc(t("doorbells_empty"))}</div>`;
   } else {
     dbGrid.innerHTML = doorbells
       .map((db) => {
         const tc = db.tone_control || {};
         const vol = db.ring_volume ?? 50;
         const detectedHint = tc.supported
-          ? `<span class="tag">Feld: ${esc(tc.field_path)}</span>`
-          : `<span class="tag warn">Ton-Feld via Diagnose prüfbar</span>`;
+          ? `<span class="tag">${esc(t("doorbell_field_tag", { path: tc.field_path }))}</span>`
+          : `<span class="tag warn">${esc(t("doorbell_field_diag"))}</span>`;
         return `
           <div class="card" data-doorbell-card="${esc(db.id)}">
             <div class="device-card-head">
@@ -325,24 +555,24 @@ function renderDevices(chimes, doorbells, ringtones, ov) {
             </div>
             <div class="stack">
               <label class="field">
-                <span>Türklingelton (Browser) / Besucherton (iOS-App)</span>
+                <span>${esc(t("doorbell_tone_label"))}</span>
                 <select class="db-tone-select">
-                  <option value="">— Ton unverändert lassen —</option>
+                  <option value="">${esc(t("tone_unchanged"))}</option>
                   ${ringtoneOptionsHtml(ringtones, tc.current_ringtone_id || "", "doorbell")}
                 </select>
               </label>
               <div class="row-2">
                 <label class="field">
-                  <span>Klingel-Lautstärke außen: <strong class="db-vol-val">${vol}%</strong></span>
+                  <span>${esc(t("doorbell_volume_label"))} <strong class="db-vol-val">${vol}%</strong></span>
                   <input type="range" class="db-vol-range" min="0" max="100" value="${vol}" />
                 </label>
                 <label class="field">
-                  <span>Wiederholungen</span>
+                  <span>${esc(t("repeats_label"))}</span>
                   <input type="number" class="db-repeat-input" min="1" max="10" value="${db.repeat_times ?? 1}" />
                 </label>
               </div>
               <div class="btn-row">
-                <button class="btn btn-primary btn-sm btn-apply-doorbell" data-camera-id="${esc(db.id)}">✓ Direkt in Protect setzen</button>
+                <button class="btn btn-primary btn-sm btn-apply-doorbell" data-camera-id="${esc(db.id)}">${esc(t("btn_apply_doorbell"))}</button>
               </div>
             </div>
           </div>
@@ -351,23 +581,42 @@ function renderDevices(chimes, doorbells, ringtones, ov) {
       .join("");
   }
 
-  // Protect Ringtones chips
+  // Protect Ringtones slot meter & playable cards
   $("#protect-ringtones-count").textContent = String(ringtones.length);
+  const devSlots = $("#devices-protect-slots");
+  if (devSlots) devSlots.innerHTML = renderProtectSlotsHtml(ov.protect_slots);
+
+  const firstChime = chimes[0] || null;
   const rtList = $("#protect-ringtones-list");
   if (!ringtones.length) {
-    rtList.innerHTML = `<span class="muted small">Noch keine Töne aus UniFi Protect geladen.</span>`;
+    rtList.innerHTML = `<div class="empty-state">${esc(t("ringtones_empty"))}</div>`;
   } else {
     rtList.innerHTML = ringtones
       .map((rt) => {
         const badges = [];
-        if (rt.chime_ringtone_id) badges.push("Chime");
-        if (rt.doorbell_ringtone_id) badges.push("Türklingel");
+        if (rt.chime_ringtone_id) badges.push(t("tone_scope_chime"));
+        if (rt.doorbell_ringtone_id) badges.push(t("tone_scope_doorbell"));
         const scope = badges.length ? badges.join(" + ") : rt.id.slice(0, 8);
+        const sizeTxt = rt.size ? ` · ${fmtSize(rt.size)}` : "";
+        const kindTxt = rt.is_default ? t("tone_kind_default") : t("tone_kind_custom");
+        const chimeTestBtn = firstChime
+          ? `<button type="button" class="btn btn-secondary btn-icon btn-chime-preview-tone" data-ringtone-id="${esc(rt.chime_ringtone_id || rt.id)}" data-ringtone-name="${esc(rt.name)}" data-chime-id="${esc(firstChime.id)}" data-chime-name="${esc(firstChime.name)}" title="${esc(t("btn_play_chime_title", { name: firstChime.name }))}">🔔</button>`
+          : "";
+        const deleteBtn = !rt.is_default
+          ? `<button type="button" class="btn btn-danger btn-icon btn-del-protect-tone" data-ringtone-id="${esc(rt.id)}" data-ringtone-name="${esc(rt.name)}" title="${esc(t("btn_del_protect_title"))}">🗑</button>`
+          : "";
         return `
-        <span class="chip" title="Chime-ID: ${esc(rt.chime_ringtone_id || "-")} | Klingel-ID: ${esc(rt.doorbell_ringtone_id || "-")}">
-          ${rt.is_default ? "🔔" : "🎵"} <strong>${esc(rt.name)}</strong>
-          <span class="muted small">${esc(scope)}</span>
-        </span>
+        <div class="tone-card" title="Chime-ID: ${esc(rt.chime_ringtone_id || "-")} | Doorbell-ID: ${esc(rt.doorbell_ringtone_id || "-")}">
+          <div class="tone-main">
+            <div class="tone-name">${rt.is_default ? "🔔" : "🎵"} ${esc(rt.name)}</div>
+            <div class="tone-meta">${esc(kindTxt)} · ${esc(scope)}${esc(sizeTxt)}</div>
+          </div>
+          <div class="tone-actions">
+            <button type="button" class="btn btn-secondary btn-icon btn-play-protect-tone" data-ringtone-id="${esc(rt.id)}" title="${esc(t("btn_play_browser_title"))}">▶</button>
+            ${chimeTestBtn}
+            ${deleteBtn}
+          </div>
+        </div>
       `;
       })
       .join("");
@@ -376,33 +625,38 @@ function renderDevices(chimes, doorbells, ringtones, ov) {
 
 /* ---------------- Sound Library & Studio ---------------- */
 
-function renderSounds(sounds) {
+function renderSounds(sounds, protectSlots = null, storage = null) {
+  const studioSlots = $("#studio-protect-slots");
+  if (studioSlots) studioSlots.innerHTML = renderProtectSlotsHtml(protectSlots);
+  const studioStorage = $("#studio-storage-meter");
+  if (studioStorage) studioStorage.innerHTML = renderStorageMeterHtml(storage, false);
+
   $("#local-sounds-count").textContent = String(sounds.length);
   const list = $("#local-sounds-list");
   if (!sounds.length) {
-    list.innerHTML = `<div class="empty-state">Noch keine Sounds in deiner Bibliothek. Lade oben eine Datei hoch, lade per URL herunter oder suche über MyInstants.</div>`;
+    list.innerHTML = `<div class="empty-state">${esc(t("library_empty"))}</div>`;
     return;
   }
 
   list.innerHTML = sounds
     .map((s) => {
       const sizeBadge = s.protect_ready
-        ? `<span class="tag">Protect-MP3 (${fmtSize(s.size_bytes)})</span>`
-        : `<span class="tag warn">&gt; 1 MB (${fmtSize(s.size_bytes)}) – bitte kürzen</span>`;
+        ? `<span class="tag">${esc(t("sound_protect_ok", { size: fmtSize(s.size_bytes) }))}</span>`
+        : `<span class="tag warn">${esc(t("sound_protect_big", { size: fmtSize(s.size_bytes) }))}</span>`;
       const syncedBadge = s.protect_ringtone_id
-        ? `<span class="tag info">In Protect hochgeladen</span>`
+        ? `<span class="tag info">${esc(t("sound_synced"))}</span>`
         : "";
       return `
         <div class="sound-row">
           <div class="sound-info">
             <strong>${esc(s.name)} ${sizeBadge} ${syncedBadge}</strong>
-            <span>Dauer: ${Number(s.duration || 0).toFixed(1)}s · Bitrate: ${esc(s.bitrate || "128k")} · Quelle: ${esc(s.source || "upload")}</span>
+            <span>${esc(t("sound_meta", { dur: Number(s.duration || 0).toFixed(1), br: s.bitrate || "128k", src: s.source || "upload" }))}</span>
           </div>
           <div class="btn-row">
-            <button class="btn btn-secondary btn-sm btn-play-sound" data-sound-id="${esc(s.id)}">▶ Vorhören</button>
-            <button class="btn btn-secondary btn-sm btn-edit-sound" data-sound-id="${esc(s.id)}">✂️ Bearbeiten</button>
-            <a class="btn btn-secondary btn-sm" href="api/sounds/${esc(s.id)}/download" download>⬇ MP3</a>
-            <button class="btn btn-success btn-sm btn-push-sound" data-sound-id="${esc(s.id)}">☁️ Zu Protect</button>
+            <button class="btn btn-secondary btn-sm btn-play-sound" data-sound-id="${esc(s.id)}">${esc(t("btn_preview"))}</button>
+            <button class="btn btn-secondary btn-sm btn-edit-sound" data-sound-id="${esc(s.id)}">${esc(t("btn_edit"))}</button>
+            <a class="btn btn-secondary btn-sm" href="api/sounds/${esc(s.id)}/download" download>${esc(t("btn_mp3"))}</a>
+            <button class="btn btn-success btn-sm btn-push-sound" data-sound-id="${esc(s.id)}">${esc(t("btn_push_protect"))}</button>
             <button class="btn btn-danger btn-sm btn-del-sound" data-sound-id="${esc(s.id)}">🗑</button>
           </div>
         </div>
@@ -453,12 +707,12 @@ async function openWaveformEditor(soundId) {
   ctx.clearRect(0, 0, w, h);
   ctx.fillStyle = "#94a3b8";
   ctx.font = "14px sans-serif";
-  ctx.fillText("Lade Wellenform…", 20, h / 2);
+  ctx.fillText(t("ed_loading_wave"), 20, h / 2);
 
   try {
     const resp = await fetch(`api/sounds/${sound.id}/stream?raw=true`);
     if (!resp.ok) {
-      throw new Error(`Audio-Stream fehlgeschlagen (HTTP ${resp.status})`);
+      throw new Error(`HTTP ${resp.status}`);
     }
     const buf = await resp.arrayBuffer();
     if (seq !== state.editor.loadSeq) return;
@@ -481,16 +735,21 @@ async function openWaveformEditor(soundId) {
     errCtx.clearRect(0, 0, ew, eh);
     errCtx.fillStyle = "#fca5a5";
     errCtx.font = "13px sans-serif";
-    errCtx.fillText(`Wellenform konnte nicht geladen werden: ${err.message}`, 16, eh / 2);
+    errCtx.fillText(t("ed_wave_error", { msg: err.message }), 16, eh / 2);
   }
 }
 
 function updateEditorMetaBar(sound) {
   const ok = sound.protect_ready;
+  const slots = state.overview && state.overview.protect_slots;
+  const slotBadge = slots
+    ? `<span class="${slots.status === "full" ? "tag danger" : slots.status === "warn" ? "tag warn" : "tag info"}">${esc(t("ed_meta_slots", { total: slots.total, max: slots.max_slots }))}</span>`
+    : "";
   $("#ed-meta-bar").innerHTML = `
-    <span>Original: <strong>${Number(sound.raw_duration || sound.duration || 0).toFixed(2)}s</strong></span>
-    <span>Gerenderter Clip: <strong>${Number(sound.duration || 0).toFixed(2)}s</strong> (${fmtSize(sound.size_bytes)}, ${esc(sound.bitrate || "128k")})</span>
-    <span class="${ok ? "tag" : "tag warn"}">${ok ? "✓ Protect-kompatibel (< 1 MB)" : "⚠ Zu groß für Protect"}</span>
+    <span>${esc(t("ed_meta_orig"))} <strong>${Number(sound.raw_duration || sound.duration || 0).toFixed(2)}s</strong></span>
+    <span>${esc(t("ed_meta_clip"))} <strong>${Number(sound.duration || 0).toFixed(2)}s</strong> (${fmtSize(sound.size_bytes)}, ${esc(sound.bitrate || "128k")})</span>
+    <span class="${ok ? "tag" : "tag warn"}">${esc(ok ? t("ed_meta_ok") : t("ed_meta_big"))}</span>
+    ${slotBadge}
   `;
 }
 
@@ -511,11 +770,9 @@ function drawWaveform() {
   const sx = (startSec / total) * w;
   const ex = (endSec / total) * w;
 
-  // Highlight selected trim region
   ctx.fillStyle = "rgba(14, 165, 233, 0.16)";
   ctx.fillRect(sx, 0, Math.max(2, ex - sx), h);
 
-  // Waveform bars
   for (let i = 0; i < w; i += 2) {
     let min = 1.0;
     let max = -1.0;
@@ -532,7 +789,6 @@ function drawWaveform() {
     ctx.fillRect(i, yTop, 1.6, barH);
   }
 
-  // Selection handles
   ctx.strokeStyle = "#10b981";
   ctx.lineWidth = 2;
   ctx.beginPath();
@@ -608,7 +864,7 @@ function renderPresetsAndSchedules(ov) {
   const pList = $("#presets-list");
 
   if (!presets.length) {
-    pList.innerHTML = `<div class="empty-state">Noch keine Presets angelegt. Erstelle z. B. „Standard“ und „Weihnachten“.</div>`;
+    pList.innerHTML = `<div class="empty-state">${esc(t("presets_empty"))}</div>`;
   } else {
     pList.innerHTML = presets
       .map((p) => {
@@ -617,12 +873,12 @@ function renderPresetsAndSchedules(ov) {
           <div class="list-item ${isActive ? "active-item" : ""}">
             <div>
               <strong>${esc(p.icon || "🎵")} ${esc(p.name)}</strong>
-              ${p.is_default ? `<span class="tag info">Standard</span>` : ""}
-              ${isActive ? `<span class="tag">Aktiv</span>` : ""}
-              <div class="muted small">${esc(p.description || "")} · ${(p.chimes || []).length} Chime(s), ${(p.doorbells || []).length} Klingel(n)</div>
+              ${p.is_default ? `<span class="tag info">${esc(t("tag_default"))}</span>` : ""}
+              ${isActive ? `<span class="tag">${esc(t("tag_active"))}</span>` : ""}
+              <div class="muted small">${esc(p.description || "")}${p.description ? " · " : ""}${esc(t("preset_devices_summary", { chimes: (p.chimes || []).length, doorbells: (p.doorbells || []).length }))}</div>
             </div>
             <div class="btn-row">
-              <button class="btn btn-primary btn-sm btn-apply-preset" data-preset-id="${esc(p.id)}">▶ Aktivieren</button>
+              <button class="btn btn-primary btn-sm btn-apply-preset" data-preset-id="${esc(p.id)}">${esc(t("btn_activate"))}</button>
               <button class="btn btn-secondary btn-sm btn-edit-preset" data-preset-id="${esc(p.id)}">✎</button>
               <button class="btn btn-danger btn-sm btn-del-preset" data-preset-id="${esc(p.id)}">🗑</button>
             </div>
@@ -634,21 +890,23 @@ function renderPresetsAndSchedules(ov) {
 
   const sList = $("#schedules-list");
   if (!schedules.length) {
-    sList.innerHTML = `<div class="empty-state">Noch keine Zeitpläne angelegt. Nutze oben eine Schnellvorlage (z. B. Weihnachten) oder „+ Neuer Zeitplan“.</div>`;
+    sList.innerHTML = `<div class="empty-state">${esc(t("schedules_empty"))}</div>`;
   } else {
     sList.innerHTML = schedules
       .map((sc) => {
         const target = presets.find((p) => p.id === sc.preset_id);
         const isActive = ov.active_schedule_id === sc.id;
-        const datePart = sc.start_date && sc.end_date ? `${sc.start_date} – ${sc.end_date}` : "Jedes Datum";
+        const datePart = sc.start_date && sc.end_date ? `${sc.start_date} – ${sc.end_date}` : t("schedule_every_date");
         const timePart = sc.start_time && sc.end_time ? ` · ${sc.start_time}–${sc.end_time}` : "";
+        const dayPart = formatWeekdays(sc.weekdays);
+        const daySuffix = dayPart ? ` · ${dayPart}` : "";
         return `
           <div class="list-item ${isActive ? "active-item" : ""}">
             <div>
               <strong>${esc(sc.name)}</strong>
-              ${isActive ? `<span class="tag">Läuft gerade</span>` : ""}
-              ${!sc.enabled ? `<span class="tag warn">Pausiert</span>` : ""}
-              <div class="muted small">→ ${esc(target ? `${target.icon || ""} ${target.name}` : "Unbekanntes Preset")} · ${esc(datePart)}${esc(timePart)} · Prio ${sc.priority}</div>
+              ${isActive ? `<span class="tag">${esc(t("tag_running"))}</span>` : ""}
+              ${!sc.enabled ? `<span class="tag warn">${esc(t("tag_paused"))}</span>` : ""}
+              <div class="muted small">→ ${esc(target ? `${target.icon || ""} ${target.name}` : t("schedule_unknown_preset"))} · ${esc(datePart)}${esc(daySuffix)}${esc(timePart)} · ${esc(t("schedule_prio", { p: sc.priority }))}</div>
             </div>
             <div class="btn-row">
               <button class="btn btn-secondary btn-sm btn-edit-schedule" data-schedule-id="${esc(sc.id)}">✎</button>
@@ -667,7 +925,7 @@ function openPresetModal(preset = null) {
   const doorbells = (ov.devices && ov.devices.doorbells) || [];
   const ringtones = ov.ringtones || [];
 
-  $("#preset-modal-title").textContent = preset ? "Preset bearbeiten" : "Neues Preset";
+  $("#preset-modal-title").textContent = preset ? t("pr_modal_edit") : t("pr_modal_new");
   $("#pr-id").value = preset ? preset.id : "";
   $("#pr-name").value = preset ? preset.name : "";
   $("#pr-icon").value = preset ? preset.icon || "🎵" : "🎄";
@@ -678,7 +936,7 @@ function openPresetModal(preset = null) {
   let html = "";
 
   if (!chimes.length && !doorbells.length) {
-    html = `<div class="empty-state">Synchronisiere zuerst deine Geräte mit UniFi Protect, um Töne pro Gerät zuzuweisen.</div>`;
+    html = `<div class="empty-state">${esc(t("pr_no_devices"))}</div>`;
   } else {
     for (const ch of chimes) {
       const existing = ((preset && preset.chimes) || []).find((x) => x.chime_id === ch.id) || {};
@@ -686,22 +944,22 @@ function openPresetModal(preset = null) {
       const camId = existing.camera_id || rs.cameraId || (ch.camera_ids && ch.camera_ids[0]) || "";
       html += `
         <div class="card" data-pr-chime="${esc(ch.id)}" data-pr-camera="${esc(camId)}">
-          <strong>🔊 Chime: ${esc(ch.name)}</strong>
+          <strong>${esc(t("pr_chime_title", { name: ch.name }))}</strong>
           <div class="stack mt-sm">
             <label class="field">
-              <span>Klingelton</span>
+              <span>${esc(t("pr_chime_tone"))}</span>
               <select class="pr-chime-tone">
-                <option value="">— Nicht ändern —</option>
+                <option value="">${esc(t("tone_no_change"))}</option>
                 ${ringtoneOptionsHtml(ringtones, existing.ringtone_id || "")}
               </select>
             </label>
             <div class="row-2">
               <label class="field">
-                <span>Lautstärke (0–100)</span>
+                <span>${esc(t("pr_chime_vol"))}</span>
                 <input type="number" class="pr-chime-vol" min="0" max="100" value="${existing.volume ?? rs.volume ?? 80}" />
               </label>
               <label class="field">
-                <span>Wiederholungen</span>
+                <span>${esc(t("repeats_label"))}</span>
                 <input type="number" class="pr-chime-rep" min="1" max="10" value="${existing.repeat_times ?? rs.repeatTimes ?? 1}" />
               </label>
             </div>
@@ -713,23 +971,23 @@ function openPresetModal(preset = null) {
       const existing = ((preset && preset.doorbells) || []).find((x) => x.camera_id === db.id) || {};
       html += `
         <div class="card" data-pr-doorbell="${esc(db.id)}">
-          <strong>🚪 Türklingel: ${esc(db.name)}</strong>
+          <strong>${esc(t("pr_doorbell_title", { name: db.name }))}</strong>
           <div class="stack mt-sm">
             <label class="field">
-              <span>Türklingelton (Browser) / Besucherton (iOS-App) – optional</span>
+              <span>${esc(t("pr_doorbell_tone"))}</span>
               <select class="pr-db-tone">
-                <option value="">— Nicht ändern —</option>
+                <option value="">${esc(t("tone_no_change"))}</option>
                 ${ringtoneOptionsHtml(ringtones, existing.ringtone_id || "", "doorbell")}
               </select>
             </label>
             <div class="row-2">
               <label class="field">
-                <span>Lautstärke außen (0–100, leer = unverändert)</span>
-                <input type="number" class="pr-db-vol" min="0" max="100" value="${existing.ring_volume ?? ""}" placeholder="z. B. 30" />
+                <span>${esc(t("pr_doorbell_vol"))}</span>
+                <input type="number" class="pr-db-vol" min="0" max="100" value="${existing.ring_volume ?? ""}" placeholder="${esc(t("pr_placeholder_vol"))}" />
               </label>
               <label class="field">
-                <span>Wiederholungen (leer = unverändert)</span>
-                <input type="number" class="pr-db-rep" min="1" max="10" value="${existing.repeat_times ?? ""}" placeholder="z. B. 1" />
+                <span>${esc(t("pr_doorbell_rep"))}</span>
+                <input type="number" class="pr-db-rep" min="1" max="10" value="${existing.repeat_times ?? ""}" placeholder="${esc(t("pr_placeholder_rep"))}" />
               </label>
             </div>
           </div>
@@ -741,23 +999,73 @@ function openPresetModal(preset = null) {
   openModal("modal-preset");
 }
 
+function applyCurrentProtectSnapshotToPresetModal() {
+  const ov = state.overview || {};
+  const chimes = (ov.devices && ov.devices.chimes) || [];
+  const doorbells = (ov.devices && ov.devices.doorbells) || [];
+  const ringtones = ov.ringtones || [];
+
+  $$("[data-pr-chime]").forEach((el) => {
+    const ch = chimes.find((c) => c.id === el.dataset.prChime);
+    if (!ch) return;
+    const rs = (ch.ring_settings && ch.ring_settings[0]) || {};
+    const curTone = rs.ringtoneId || "";
+    const sel = el.querySelector(".pr-chime-tone");
+    sel.innerHTML = `<option value="">${esc(t("tone_no_change"))}</option>${ringtoneOptionsHtml(ringtones, curTone, "chime")}`;
+    el.querySelector(".pr-chime-vol").value = rs.volume ?? ch.volume ?? 80;
+    el.querySelector(".pr-chime-rep").value = rs.repeatTimes ?? ch.repeat_times ?? 1;
+  });
+
+  $$("[data-pr-doorbell]").forEach((el) => {
+    const db = doorbells.find((d) => d.id === el.dataset.prDoorbell);
+    if (!db) return;
+    const tc = db.tone_control || {};
+    const sel = el.querySelector(".pr-db-tone");
+    sel.innerHTML = `<option value="">${esc(t("tone_no_change"))}</option>${ringtoneOptionsHtml(ringtones, tc.current_ringtone_id || "", "doorbell")}`;
+    el.querySelector(".pr-db-vol").value = db.ring_volume ?? "";
+    el.querySelector(".pr-db-rep").value = db.repeat_times ?? 1;
+  });
+
+  toast(t("toast_snapshot_applied"), "success");
+}
+
+function renderWeekdayPicker(selectedDays = []) {
+  const group = $("#sc-weekdays-group");
+  if (!group) return;
+  const selected = new Set((selectedDays || []).map((d) => Number(d)));
+  const names = t("weekdays_short");
+  group.innerHTML = names
+    .map((label, idx) => {
+      const isChecked = selected.has(idx);
+      return `
+        <label class="weekday-chip ${isChecked ? "selected" : ""}">
+          <input type="checkbox" class="sc-weekday-cb" value="${idx}" ${isChecked ? "checked" : ""} />
+          <span>${esc(label)}</span>
+        </label>
+      `;
+    })
+    .join("");
+}
+
 function openScheduleModal(schedule = null, quickTemplate = null) {
   const presets = (state.overview && state.overview.presets) || [];
   if (!presets.length) {
-    toast("Bitte lege zuerst mindestens ein Preset an (links).", "warning");
+    toast(t("toast_need_preset_first"), "warning");
     return;
   }
 
-  $("#schedule-modal-title").textContent = schedule ? "Zeitplan bearbeiten" : "Neuer Zeitplan";
+  $("#schedule-modal-title").textContent = schedule ? t("sc_modal_edit") : t("sc_modal_new");
   $("#sc-preset").innerHTML = presets
     .map((p) => `<option value="${esc(p.id)}">${esc(p.icon || "🎵")} ${esc(p.name)}</option>`)
     .join("");
 
+  const isEn = state.lang === "en";
   const templates = {
-    christmas: { name: "Weihnachten", recurring: true, start_date: "12-01", end_date: "12-26", start_time: "", end_time: "", priority: 20 },
-    halloween: { name: "Halloween", recurring: true, start_date: "10-31", end_date: "10-31", start_time: "", end_time: "", priority: 25 },
-    newyear: { name: "Silvester", recurring: true, start_date: "12-31", end_date: "01-01", start_time: "", end_time: "", priority: 25 },
-    quiet: { name: "Nachtruhe", recurring: true, start_date: "", end_date: "", start_time: "22:00", end_time: "07:00", priority: 50 },
+    christmas: { name: isEn ? "Christmas" : "Weihnachten", recurring: true, start_date: "12-01", end_date: "12-26", start_time: "", end_time: "", weekdays: [], priority: 20 },
+    halloween: { name: "Halloween", recurring: true, start_date: "10-31", end_date: "10-31", start_time: "", end_time: "", weekdays: [], priority: 25 },
+    newyear: { name: isEn ? "New Year" : "Silvester", recurring: true, start_date: "12-31", end_date: "01-01", start_time: "", end_time: "", weekdays: [], priority: 25 },
+    quiet: { name: isEn ? "Quiet Hours" : "Nachtruhe", recurring: true, start_date: "", end_date: "", start_time: "22:00", end_time: "07:00", weekdays: [], priority: 50 },
+    weekend_quiet: { name: isEn ? "Weekend Quiet" : "Wochenende leise", recurring: true, start_date: "", end_date: "", start_time: "22:00", end_time: "09:00", weekdays: [5, 6], priority: 55 },
   };
   const src = schedule || (quickTemplate ? templates[quickTemplate] : null) || {};
 
@@ -771,6 +1079,7 @@ function openScheduleModal(schedule = null, quickTemplate = null) {
   $("#sc-end-time").value = src.end_time || "";
   $("#sc-priority").value = src.priority ?? 20;
   $("#sc-enabled").checked = src.enabled !== false;
+  renderWeekdayPicker(src.weekdays || []);
 
   openModal("modal-schedule");
 }
@@ -786,11 +1095,12 @@ function renderSettingsForm(cfg) {
   $("#cfg-doorbell-path").value = cfg.custom_doorbell_tone_path || "";
   $("#cfg-upload-endpoint").value = cfg.custom_upload_endpoint || "";
 
-  $("#hint-api-key").textContent = cfg.has_api_key ? "Gespeichert" : "Fehlt";
+  $("#hint-api-key").textContent = cfg.has_api_key ? t("tag_saved") : t("tag_missing");
   $("#hint-api-key").className = cfg.has_api_key ? "tag" : "tag warn";
-  $("#hint-password").textContent = cfg.has_password ? "Gespeichert" : "Optional";
+  $("#hint-password").textContent = cfg.has_password ? t("tag_saved") : t("tag_optional");
   $("#hint-password").className = cfg.has_password ? "tag" : "tag info";
 
+  $("#cfg-language").value = cfg.language === "en" ? "en" : "de";
   $("#cfg-scheduler-enabled").checked = cfg.scheduler_enabled !== false;
   $("#cfg-timezone").value = cfg.timezone || "Europe/Berlin";
   $("#cfg-mqtt-enabled").checked = cfg.mqtt_enabled !== false;
@@ -799,7 +1109,7 @@ function renderSettingsForm(cfg) {
   $("#cfg-mqtt-port").value = cfg.mqtt_port || 1883;
   $("#cfg-mqtt-user").value = cfg.mqtt_username || "";
   $("#cfg-mqtt-pass").value = "";
-  $("#hint-mqtt-pw").textContent = cfg.has_mqtt_password ? "Gespeichert" : "";
+  $("#hint-mqtt-pw").textContent = cfg.has_mqtt_password ? t("tag_saved") : "";
   $("#mqtt-manual-fields").classList.toggle("hidden", $("#cfg-mqtt-auto").checked);
   state.settingsDirty = false;
 }
@@ -807,7 +1117,7 @@ function renderSettingsForm(cfg) {
 function renderLogs(logs) {
   const el = $("#logs-list");
   if (!logs.length) {
-    el.innerHTML = `<div class="empty-state">Noch keine Einträge.</div>`;
+    el.innerHTML = `<div class="empty-state">${esc(t("logs_empty"))}</div>`;
     return;
   }
   el.innerHTML = logs
@@ -825,6 +1135,7 @@ function renderLogs(logs) {
 /* ---------------- Actions & Event Wiring ---------------- */
 
 async function saveSettings(andSync = false) {
+  const chosenLang = $("#cfg-language").value === "en" ? "en" : "de";
   const body = {
     protect_host: $("#cfg-protect-host").value.trim(),
     verify_ssl: $("#cfg-verify-ssl").checked,
@@ -833,6 +1144,7 @@ async function saveSettings(andSync = false) {
     custom_upload_endpoint: $("#cfg-upload-endpoint").value.trim(),
     scheduler_enabled: $("#cfg-scheduler-enabled").checked,
     timezone: $("#cfg-timezone").value.trim() || "Europe/Berlin",
+    language: chosenLang,
     mqtt_enabled: $("#cfg-mqtt-enabled").checked,
     mqtt_auto_supervisor: $("#cfg-mqtt-auto").checked,
     mqtt_host: $("#cfg-mqtt-host").value.trim(),
@@ -849,7 +1161,8 @@ async function saveSettings(andSync = false) {
     body: JSON.stringify(body),
   });
   state.settingsDirty = false;
-  toast("Einstellungen gespeichert.", "success");
+  if (chosenLang !== state.lang) applyLanguage(chosenLang, false);
+  toast(t("toast_settings_saved"), "success");
 
   if (andSync) {
     await triggerProtectSync();
@@ -860,47 +1173,63 @@ async function saveSettings(andSync = false) {
 
 async function triggerProtectSync() {
   const btn = $("#btn-sync");
-  await withBusyButton(btn, "↻ Synchronisiere…", async () => {
+  await withBusyButton(btn, t("btn_syncing"), async () => {
     try {
       const res = await apiFetch("api/protect/sync", { method: "POST" });
       if (res.errors && res.errors.length) {
-        toast(`Sync mit Hinweisen: ${res.errors.join(" | ")}`, "warning", 6500);
+        toast(t("toast_sync_warn", { msg: res.errors.join(" | ") }), "warning", 6500);
       } else {
         toast(
-          `Verbunden! ${(res.chimes || []).length} Chime(s), ${(res.doorbells || []).length} Klingel(n), ${(res.ringtones || []).length} Töne geladen.`,
+          t("toast_sync_ok", {
+            chimes: (res.chimes || []).length,
+            doorbells: (res.doorbells || []).length,
+            ringtones: (res.ringtones || []).length,
+          }),
           "success"
         );
       }
       await loadOverview();
     } catch (err) {
-      toast(`Sync fehlgeschlagen: ${err.message}`, "error", 6000);
+      toast(t("toast_sync_fail", { msg: err.message }), "error", 6000);
     }
   });
 }
 
 async function pushSoundToProtect(soundId, triggerBtn = null) {
-  await withBusyButton(triggerBtn, "☁️ Lade hoch…", async () => {
-    toast("Lade MP3 zu UniFi Protect hoch…", "info", 2500);
+  const slots = state.overview && state.overview.protect_slots;
+  if (slots && slots.is_full) {
+    const proceed = confirm(
+      t("confirm_push_full", {
+        total: slots.total,
+        max: slots.max_slots,
+        def: slots.default_count,
+        custom: slots.custom_count,
+      })
+    );
+    if (!proceed) return;
+  }
+  await withBusyButton(triggerBtn, t("btn_pushing"), async () => {
+    toast(t("toast_pushing_mp3"), "info", 2500);
     try {
       const res = await apiFetch(`api/sounds/${soundId}/push-protect`, { method: "POST" });
       if (res.success) {
-        toast(`MP3 direkt nach UniFi Protect hochgeladen (${res.endpoint})!`, "success", 5000);
+        toast(t("toast_push_ok", { ep: res.endpoint }), "success", 5000);
         await loadOverview();
       } else {
-        toast(res.message || "Direkt-Upload nicht akzeptiert – bitte MP3-Export nutzen.", "warning", 8000);
+        toast(res.message || t("toast_push_fallback"), "warning", 9000);
       }
     } catch (err) {
-      toast(`Upload fehlgeschlagen: ${err.message}`, "error", 6000);
+      toast(t("toast_push_fail", { msg: err.message }), "error", 6000);
     }
   });
 }
 
 async function evaluateSchedulesNow(triggerBtn = null) {
-  await withBusyButton(triggerBtn, "Prüfe…", async () => {
+  await withBusyButton(triggerBtn, t("btn_evaluating"), async () => {
     try {
       const res = await apiFetch("api/schedules/evaluate?force=true", { method: "POST" });
-      if (res.skipped) toast(`Übersprungen (${res.reason})`, "info");
-      else toast("Zeitpläne geprüft & passendes Preset angewendet!", "success");
+      if (res.skipped) toast(t("toast_eval_skipped", { reason: res.reason }), "info");
+      else toast(t("toast_eval_ok"), "success");
       await loadOverview();
     } catch (err) {
       toast(err.message, "error");
@@ -908,7 +1237,28 @@ async function evaluateSchedulesNow(triggerBtn = null) {
   });
 }
 
+function initSimulatorDefaultTime() {
+  const input = $("#sim-datetime");
+  if (!input || input.value) return;
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  input.value = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}T${pad(now.getHours())}:${pad(now.getMinutes())}`;
+}
+
 document.addEventListener("DOMContentLoaded", () => {
+  // Initial language from localStorage (overridden by server setting once overview loads)
+  let savedLang = "de";
+  try {
+    savedLang = localStorage.getItem("ucs_lang") || "de";
+  } catch {}
+  applyLanguage(savedLang, false);
+  initSimulatorDefaultTime();
+
+  // Language switcher in topbar
+  $$(".lang-btn").forEach((btn) =>
+    btn.addEventListener("click", () => applyLanguage(btn.dataset.lang, true))
+  );
+
   // Quick audio ended cleanup
   const quickAudio = $("#quick-audio-player");
   if (quickAudio) {
@@ -921,7 +1271,6 @@ document.addEventListener("DOMContentLoaded", () => {
   $$("[data-goto-tab]").forEach((btn) => btn.addEventListener("click", () => switchTab(btn.dataset.gotoTab)));
   $$("[data-close-modal]").forEach((btn) => btn.addEventListener("click", () => closeModal(btn.dataset.closeModal)));
 
-  // Close modal on backdrop click or Escape key
   $$(".modal").forEach((modal) => {
     modal.addEventListener("click", (e) => {
       if (e.target === modal) closeModal(modal.id);
@@ -931,7 +1280,6 @@ document.addEventListener("DOMContentLoaded", () => {
     if (e.key === "Escape") closeAllOpenModals();
   });
 
-  // Redraw waveform cleanly on window/orientation resize
   window.addEventListener("resize", () => {
     if (!$("#modal-editor").classList.contains("hidden") && state.editor.audioBuffer) {
       drawWaveform();
@@ -955,7 +1303,7 @@ document.addEventListener("DOMContentLoaded", () => {
   $("#form-settings").addEventListener("submit", async (e) => {
     e.preventDefault();
     const btn = e.target.querySelector("button[type=submit]");
-    await withBusyButton(btn, "Speichere…", async () => {
+    await withBusyButton(btn, t("btn_saving"), async () => {
       try {
         await saveSettings(false);
       } catch (err) {
@@ -964,7 +1312,7 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
   $("#btn-test-sync").addEventListener("click", async () => {
-    await withBusyButton($("#btn-test-sync"), "Verbinde…", async () => {
+    await withBusyButton($("#btn-test-sync"), t("btn_connecting"), async () => {
       try {
         await saveSettings(true);
       } catch (err) {
@@ -975,17 +1323,17 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Diagnostics
   $("#btn-run-diag").addEventListener("click", async () => {
-    await withBusyButton($("#btn-run-diag"), "Prüfe…", async () => {
+    await withBusyButton($("#btn-run-diag"), t("btn_evaluating"), async () => {
       const out = $("#diag-output");
-      out.textContent = "Führe bereinigte Protect API-Diagnose aus…";
+      out.textContent = t("diag_running");
       try {
         const diag = await apiFetch("api/protect/diagnostics");
         state.lastDiagJson = JSON.stringify(diag, null, 2);
         out.textContent = state.lastDiagJson;
         $("#btn-copy-diag").classList.remove("hidden");
-        toast("API-Diagnose abgeschlossen.", "success");
+        toast(t("toast_diag_ok"), "success");
       } catch (err) {
-        out.textContent = `Fehler: ${err.message}`;
+        out.textContent = `${err.message}`;
         toast(err.message, "error");
       }
     });
@@ -993,9 +1341,9 @@ document.addEventListener("DOMContentLoaded", () => {
   $("#btn-copy-diag").addEventListener("click", async () => {
     try {
       await navigator.clipboard.writeText(state.lastDiagJson);
-      toast("Diagnose in Zwischenablage kopiert.", "success");
+      toast(t("toast_copy_ok"), "success");
     } catch {
-      toast("Kopieren fehlgeschlagen – bitte Text manuell markieren.", "warning");
+      toast(t("toast_copy_fail"), "warning");
     }
   });
 
@@ -1004,7 +1352,9 @@ document.addEventListener("DOMContentLoaded", () => {
   const fileInput = $("#upload-file");
   fileInput.addEventListener("change", () => {
     const f = fileInput.files && fileInput.files[0];
-    $("#upload-file-label").textContent = f ? `Ausgewählt: ${f.name} (${fmtSize(f.size)})` : "Audiodatei hier ablegen oder klicken";
+    $("#upload-file-label").textContent = f
+      ? t("upload_selected", { name: f.name, size: fmtSize(f.size) })
+      : t("upload_dropzone");
   });
   dropzone.addEventListener("dragover", (e) => {
     e.preventDefault();
@@ -1023,17 +1373,17 @@ document.addEventListener("DOMContentLoaded", () => {
   $("#form-upload").addEventListener("submit", async (e) => {
     e.preventDefault();
     const f = fileInput.files && fileInput.files[0];
-    if (!f) return toast("Bitte zuerst eine Audiodatei wählen.", "warning");
+    if (!f) return toast(t("toast_pick_file"), "warning");
     const fd = new FormData();
     fd.append("file", f);
     if ($("#upload-title").value.trim()) fd.append("title", $("#upload-title").value.trim());
     const btn = e.target.querySelector("button[type=submit]");
-    await withBusyButton(btn, "Konvertiere…", async () => {
+    await withBusyButton(btn, t("btn_uploading"), async () => {
       try {
         const created = await apiFetch("api/sounds/upload", { method: "POST", body: fd });
-        toast(`'${created.name}' importiert!`, "success");
+        toast(t("toast_uploaded", { name: created.name }), "success");
         e.target.reset();
-        $("#upload-file-label").textContent = "Audiodatei hier ablegen oder klicken";
+        $("#upload-file-label").textContent = t("upload_dropzone");
         await loadOverview();
         openWaveformEditor(created.id);
       } catch (err) {
@@ -1048,14 +1398,14 @@ document.addEventListener("DOMContentLoaded", () => {
     const url = $("#url-input").value.trim();
     const title = $("#url-title").value.trim() || null;
     const btn = e.target.querySelector("button[type=submit]");
-    await withBusyButton(btn, "Lade herunter…", async () => {
+    await withBusyButton(btn, t("btn_url_downloading"), async () => {
       try {
         const created = await apiFetch("api/sounds/download-url", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ url, title }),
         });
-        toast(`'${created.name}' heruntergeladen & konvertiert!`, "success");
+        toast(t("toast_downloaded", { name: created.name }), "success");
         e.target.reset();
         await loadOverview();
         openWaveformEditor(created.id);
@@ -1071,12 +1421,12 @@ document.addEventListener("DOMContentLoaded", () => {
     const q = $("#myinstants-query").value.trim();
     const grid = $("#myinstants-results");
     const btn = e.target.querySelector("button[type=submit]");
-    await withBusyButton(btn, "Suche…", async () => {
-      grid.innerHTML = `<div class="empty-state">Suche auf MyInstants…</div>`;
+    await withBusyButton(btn, t("btn_searching"), async () => {
+      grid.innerHTML = `<div class="empty-state">${esc(t("myinstants_loading"))}</div>`;
       try {
         const items = await apiFetch(`api/sounds/myinstants?q=${encodeURIComponent(q)}`);
         if (!items.length) {
-          grid.innerHTML = `<div class="empty-state">Keine Treffer für „${esc(q)}“ gefunden.</div>`;
+          grid.innerHTML = `<div class="empty-state">${esc(t("myinstants_no_hits", { q }))}</div>`;
           return;
         }
         grid.innerHTML = items
@@ -1086,7 +1436,7 @@ document.addEventListener("DOMContentLoaded", () => {
               <div class="instant-title">${esc(item.title)}</div>
               <div class="btn-row">
                 <button class="btn btn-secondary btn-sm btn-preview-url" data-url="${esc(item.mp3_url)}">▶</button>
-                <button class="btn btn-primary btn-sm btn-import-url" data-url="${esc(item.mp3_url)}" data-title="${esc(item.title)}">+ Ins Studio</button>
+                <button class="btn btn-primary btn-sm btn-import-url" data-url="${esc(item.mp3_url)}" data-title="${esc(item.title)}">${esc(t("btn_import_studio"))}</button>
               </div>
             </div>
           `
@@ -1096,6 +1446,84 @@ document.addEventListener("DOMContentLoaded", () => {
         grid.innerHTML = `<div class="empty-state">${esc(err.message)}</div>`;
       }
     });
+  });
+
+  // Backup Import (JSON)
+  const importFileInput = $("#backup-import-file");
+  $("#btn-backup-import").addEventListener("click", () => importFileInput.click());
+  importFileInput.addEventListener("change", async () => {
+    const f = importFileInput.files && importFileInput.files[0];
+    importFileInput.value = "";
+    if (!f) return;
+    try {
+      const parsed = JSON.parse(await f.text());
+      const presets = Array.isArray(parsed.presets) ? parsed.presets : [];
+      const schedules = Array.isArray(parsed.schedules) ? parsed.schedules : [];
+      if (!presets.length && !schedules.length) {
+        throw new Error("Empty backup");
+      }
+      if (!confirm(t("confirm_import_backup", { p: presets.length, s: schedules.length }))) return;
+      const res = await apiFetch("api/backup/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ presets, schedules, mode: "merge" }),
+      });
+      toast(
+        t("toast_backup_imported", { p: res.imported_presets || 0, s: res.imported_schedules || 0 }),
+        "success",
+        5000
+      );
+      await loadOverview();
+    } catch (err) {
+      toast(t("toast_backup_invalid", { msg: err.message }), "error", 6500);
+    }
+  });
+
+  // Schedule Dry-Run Simulator
+  $("#form-simulate").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const ts = $("#sim-datetime").value;
+    if (!ts) return;
+    const out = $("#sim-result");
+    await withBusyButton($("#btn-run-sim"), t("btn_evaluating"), async () => {
+      try {
+        const res = await apiFetch("api/schedules/simulate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ timestamp: ts }),
+        });
+        out.classList.remove("hidden");
+        if (res.winning_schedule && res.target_preset) {
+          const others = (res.matching_schedules || []).slice(1);
+          const othersHtml = others.length
+            ? `<div class="muted small mt-sm">${esc(t("sim_result_beats", { others: others.map((o) => `${o.name} (Prio ${o.priority})`).join(", ") }))}</div>`
+            : "";
+          out.innerHTML =
+            t("sim_result_schedule", {
+              schedule: esc(res.winning_schedule.name),
+              prio: esc(res.winning_schedule.priority),
+              icon: esc(res.target_preset.icon || "🎵"),
+              preset: esc(res.target_preset.name),
+            }) + othersHtml;
+        } else if (res.target_preset) {
+          out.innerHTML = t("sim_result_default", {
+            icon: esc(res.target_preset.icon || "🎵"),
+            preset: esc(res.target_preset.name),
+          });
+        } else {
+          out.textContent = t("sim_result_none");
+        }
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+
+  // Weekday chip toggle visual state
+  document.body.addEventListener("change", (e) => {
+    if (e.target.classList.contains("sc-weekday-cb")) {
+      e.target.closest(".weekday-chip").classList.toggle("selected", e.target.checked);
+    }
   });
 
   // Live slider value display
@@ -1110,134 +1538,156 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Delegated clicks across dynamic grids
   document.body.addEventListener("click", async (e) => {
-    const t = e.target.closest("button");
-    if (!t) return;
+    const tBtn = e.target.closest("button");
+    if (!tBtn) return;
 
     try {
-      // Resume active schedule directly from Devices header
-      if (t.classList.contains("btn-resume-schedule")) {
-        await evaluateSchedulesNow(t);
-      }
-      // Chime apply
-      else if (t.classList.contains("btn-apply-chime")) {
-        const card = t.closest("[data-chime-card]");
-        const chimeId = t.dataset.chimeId;
-        const cameraId = t.dataset.cameraId || null;
+      if (tBtn.classList.contains("btn-resume-schedule")) {
+        await evaluateSchedulesNow(tBtn);
+      } else if (tBtn.classList.contains("btn-apply-chime")) {
+        const card = tBtn.closest("[data-chime-card]");
+        const chimeId = tBtn.dataset.chimeId;
+        const cameraId = tBtn.dataset.cameraId || null;
         const ringtoneId = card.querySelector(".chime-tone-select").value;
         const volume = Number(card.querySelector(".chime-vol-range").value);
         const repeatTimes = Number(card.querySelector(".chime-repeat-input").value);
-        await withBusyButton(t, "Speichere…", async () => {
+        await withBusyButton(tBtn, t("btn_saving"), async () => {
           await apiFetch(`api/protect/chimes/${chimeId}/tone`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ camera_id: cameraId, ringtone_id: ringtoneId, volume, repeat_times: repeatTimes }),
           });
-          toast("Chime-Klingelton direkt in UniFi Protect aktualisiert!", "success");
+          toast(t("toast_chime_updated"), "success");
           await loadOverview();
         });
-      }
-      // Chime test
-      else if (t.classList.contains("btn-test-chime")) {
-        const card = t.closest("[data-chime-card]");
-        const chimeId = t.dataset.chimeId;
+      } else if (tBtn.classList.contains("btn-test-chime")) {
+        const card = tBtn.closest("[data-chime-card]");
+        const chimeId = tBtn.dataset.chimeId;
         const ringtoneId = card.querySelector(".chime-tone-select").value || null;
         const volume = Number(card.querySelector(".chime-vol-range").value);
-        await withBusyButton(t, "🔔 Klingelt…", async () => {
+        await withBusyButton(tBtn, "🔔 …", async () => {
           await apiFetch(`api/protect/chimes/${chimeId}/test`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ ringtone_id: ringtoneId, volume, repeat_times: 1 }),
           });
-          toast("Test-Klingeln ausgelöst!", "success");
+          toast(t("toast_chime_tested"), "success");
         });
-      }
-      // Doorbell (G6 Entry) apply
-      else if (t.classList.contains("btn-apply-doorbell")) {
-        const card = t.closest("[data-doorbell-card]");
-        const camId = t.dataset.cameraId;
+      } else if (tBtn.classList.contains("btn-apply-doorbell")) {
+        const card = tBtn.closest("[data-doorbell-card]");
+        const camId = tBtn.dataset.cameraId;
         const ringtoneId = card.querySelector(".db-tone-select").value || null;
         const ringVolume = Number(card.querySelector(".db-vol-range").value);
         const repeatTimes = Number(card.querySelector(".db-repeat-input").value) || 1;
-        await withBusyButton(t, "Speichere…", async () => {
+        await withBusyButton(tBtn, t("btn_saving"), async () => {
           await apiFetch(`api/protect/doorbells/${camId}/tone`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ ringtone_id: ringtoneId, ring_volume: ringVolume, repeat_times: repeatTimes }),
           });
-          toast("Türklingel direkt in UniFi Protect aktualisiert!", "success");
+          toast(t("toast_doorbell_updated"), "success");
           await loadOverview();
         });
-      }
-      // MyInstants preview / import
-      else if (t.classList.contains("btn-preview-url")) {
-        toggleQuickAudio(t, t.dataset.url);
-      } else if (t.classList.contains("btn-import-url")) {
-        await withBusyButton(t, "Importiere…", async () => {
+      } else if (tBtn.classList.contains("btn-play-protect-tone")) {
+        await toggleProtectToneAudio(tBtn, tBtn.dataset.ringtoneId);
+      } else if (tBtn.classList.contains("btn-chime-preview-tone")) {
+        const chimeId = tBtn.dataset.chimeId;
+        const chimeName = tBtn.dataset.chimeName || "Smart Chime";
+        const rtId = tBtn.dataset.ringtoneId;
+        const rtName = tBtn.dataset.ringtoneName || "Tone";
+        await withBusyButton(tBtn, "…", async () => {
+          await apiFetch(`api/protect/chimes/${chimeId}/test`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ ringtone_id: rtId, repeat_times: 1 }),
+          });
+          toast(t("toast_chime_preview", { tone: rtName, chime: chimeName }), "success");
+        });
+      } else if (tBtn.classList.contains("btn-del-protect-tone")) {
+        const rtId = tBtn.dataset.ringtoneId;
+        const rtName = tBtn.dataset.ringtoneName || rtId;
+        if (!confirm(t("confirm_del_protect_tone", { name: rtName }))) return;
+        await withBusyButton(tBtn, "…", async () => {
+          try {
+            await apiFetch(`api/protect/ringtones/${encodeURIComponent(rtId)}`, { method: "DELETE" });
+            toast(t("toast_protect_tone_deleted", { name: rtName }), "info");
+            await loadOverview();
+          } catch (err) {
+            if (err.message && err.message.includes("wird noch verwendet")) {
+              if (!confirm(t("confirm_force_del_protect_tone", { msg: err.message }))) return;
+              await apiFetch(`api/protect/ringtones/${encodeURIComponent(rtId)}?force=true`, { method: "DELETE" });
+              toast(t("toast_protect_tone_forced", { name: rtName }), "warning");
+              await loadOverview();
+            } else {
+              throw err;
+            }
+          }
+        });
+      } else if (tBtn.classList.contains("btn-preview-url")) {
+        toggleQuickAudio(tBtn, tBtn.dataset.url);
+      } else if (tBtn.classList.contains("btn-import-url")) {
+        await withBusyButton(tBtn, t("btn_importing"), async () => {
           const created = await apiFetch("api/sounds/download-url", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ url: t.dataset.url, title: t.dataset.title }),
+            body: JSON.stringify({ url: tBtn.dataset.url, title: tBtn.dataset.title }),
           });
-          toast(`'${created.name}' importiert!`, "success");
+          toast(t("toast_uploaded", { name: created.name }), "success");
           await loadOverview();
           openWaveformEditor(created.id);
         });
-      }
-      // Local sound controls
-      else if (t.classList.contains("btn-play-sound")) {
-        toggleQuickAudio(t, `api/sounds/${t.dataset.soundId}/stream?t=${Date.now()}`);
-      } else if (t.classList.contains("btn-edit-sound")) {
-        openWaveformEditor(t.dataset.soundId);
-      } else if (t.classList.contains("btn-push-sound")) {
-        await pushSoundToProtect(t.dataset.soundId, t);
-      } else if (t.classList.contains("btn-del-sound")) {
-        if (!confirm("Diesen Sound wirklich aus der Bibliothek löschen?")) return;
-        await withBusyButton(t, null, async () => {
-          await apiFetch(`api/sounds/${t.dataset.soundId}`, { method: "DELETE" });
-          toast("Sound gelöscht.", "info");
+      } else if (tBtn.classList.contains("btn-play-sound")) {
+        toggleQuickAudio(tBtn, `api/sounds/${tBtn.dataset.soundId}/stream?t=${Date.now()}`);
+      } else if (tBtn.classList.contains("btn-edit-sound")) {
+        openWaveformEditor(tBtn.dataset.soundId);
+      } else if (tBtn.classList.contains("btn-push-sound")) {
+        await pushSoundToProtect(tBtn.dataset.soundId, tBtn);
+      } else if (tBtn.classList.contains("btn-del-sound")) {
+        if (!confirm(t("confirm_del_sound"))) return;
+        await withBusyButton(tBtn, null, async () => {
+          await apiFetch(`api/sounds/${tBtn.dataset.soundId}`, { method: "DELETE" });
+          toast(t("toast_sound_deleted"), "info");
           await loadOverview();
         });
-      }
-      // Presets & Schedules
-      else if (t.classList.contains("btn-apply-preset")) {
-        await withBusyButton(t, "Aktiviere…", async () => {
-          const res = await apiFetch(`api/presets/${t.dataset.presetId}/apply`, { method: "POST" });
+      } else if (tBtn.classList.contains("btn-apply-preset")) {
+        await withBusyButton(tBtn, t("btn_activating"), async () => {
+          const res = await apiFetch(`api/presets/${tBtn.dataset.presetId}/apply`, { method: "POST" });
           if (res.errors && res.errors.length) {
-            toast(`Preset teilweise angewendet: ${res.errors.join(" | ")}`, "warning", 6000);
+            toast(t("toast_preset_partial", { msg: res.errors.join(" | ") }), "warning", 6000);
           } else {
-            toast(`Preset '${res.preset.name}' aktiviert!`, "success");
+            toast(t("toast_preset_applied", { name: res.preset.name }), "success");
           }
           await loadOverview();
         });
-      } else if (t.classList.contains("btn-edit-preset")) {
-        const p = (state.overview.presets || []).find((x) => x.id === t.dataset.presetId);
+      } else if (tBtn.classList.contains("btn-edit-preset")) {
+        const p = (state.overview.presets || []).find((x) => x.id === tBtn.dataset.presetId);
         if (p) openPresetModal(p);
-      } else if (t.classList.contains("btn-del-preset")) {
-        if (!confirm("Preset wirklich löschen?")) return;
-        await withBusyButton(t, null, async () => {
-          await apiFetch(`api/presets/${t.dataset.presetId}`, { method: "DELETE" });
-          toast("Preset gelöscht.", "info");
+      } else if (tBtn.classList.contains("btn-del-preset")) {
+        if (!confirm(t("confirm_del_preset"))) return;
+        await withBusyButton(tBtn, null, async () => {
+          await apiFetch(`api/presets/${tBtn.dataset.presetId}`, { method: "DELETE" });
+          toast(t("toast_preset_deleted"), "info");
           await loadOverview();
         });
-      } else if (t.classList.contains("btn-edit-schedule")) {
-        const s = (state.overview.schedules || []).find((x) => x.id === t.dataset.scheduleId);
+      } else if (tBtn.classList.contains("btn-edit-schedule")) {
+        const s = (state.overview.schedules || []).find((x) => x.id === tBtn.dataset.scheduleId);
         if (s) openScheduleModal(s);
-      } else if (t.classList.contains("btn-del-schedule")) {
-        if (!confirm("Zeitplan wirklich löschen?")) return;
-        await withBusyButton(t, null, async () => {
-          await apiFetch(`api/schedules/${t.dataset.scheduleId}`, { method: "DELETE" });
-          toast("Zeitplan gelöscht.", "info");
+      } else if (tBtn.classList.contains("btn-del-schedule")) {
+        if (!confirm(t("confirm_del_schedule"))) return;
+        await withBusyButton(tBtn, null, async () => {
+          await apiFetch(`api/schedules/${tBtn.dataset.scheduleId}`, { method: "DELETE" });
+          toast(t("toast_schedule_deleted"), "info");
           await loadOverview();
         });
-      } else if (t.dataset.quickSchedule) {
-        openScheduleModal(null, t.dataset.quickSchedule);
+      } else if (tBtn.dataset.quickSchedule) {
+        openScheduleModal(null, tBtn.dataset.quickSchedule);
       }
     } catch (err) {
       toast(err.message, "error", 6500);
     }
   });
 
-  // Editor Pointer Events (mouse + touch on iPhone & tablets)
+  // Editor Pointer Events (mouse + touch)
   const canvas = $("#waveform-canvas");
   const secFromEvent = (ev) => {
     const rect = canvas.getBoundingClientRect();
@@ -1281,7 +1731,7 @@ document.addEventListener("DOMContentLoaded", () => {
   $("#btn-ed-stop").addEventListener("click", stopEditorAudio);
   $("#btn-ed-save").addEventListener("click", async () => {
     if (!state.editor.sound) return;
-    await withBusyButton($("#btn-ed-save"), "Rendere…", async () => {
+    await withBusyButton($("#btn-ed-save"), t("ed_btn_saving"), async () => {
       try {
         const updated = await apiFetch(`api/sounds/${state.editor.sound.id}/process`, {
           method: "POST",
@@ -1298,7 +1748,7 @@ document.addEventListener("DOMContentLoaded", () => {
         });
         state.editor.sound = updated;
         updateEditorMetaBar(updated);
-        toast("MP3 neu gerendert & gespeichert!", "success");
+        toast(t("toast_rendered"), "success");
         await loadOverview();
       } catch (err) {
         toast(err.message, "error");
@@ -1312,6 +1762,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Preset & Schedule modal buttons/forms
   $("#btn-new-preset").addEventListener("click", () => openPresetModal(null));
+  $("#btn-pr-snapshot").addEventListener("click", applyCurrentProtectSnapshotToPresetModal);
   $("#btn-new-schedule").addEventListener("click", () => openScheduleModal(null));
   $("#btn-eval-schedules").addEventListener("click", () => evaluateSchedulesNow($("#btn-eval-schedules")));
 
@@ -1348,7 +1799,7 @@ document.addEventListener("DOMContentLoaded", () => {
     });
 
     const btn = e.target.querySelector("button[type=submit]");
-    await withBusyButton(btn, "Speichere…", async () => {
+    await withBusyButton(btn, t("btn_saving"), async () => {
       try {
         await apiFetch("api/presets", {
           method: "POST",
@@ -1364,7 +1815,7 @@ document.addEventListener("DOMContentLoaded", () => {
           }),
         });
         closeModal("modal-preset");
-        toast("Preset gespeichert!", "success");
+        toast(t("toast_preset_saved"), "success");
         await loadOverview();
       } catch (err) {
         toast(err.message, "error");
@@ -1374,8 +1825,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
   $("#form-schedule").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const weekdays = $$(".sc-weekday-cb:checked").map((cb) => Number(cb.value));
     const btn = e.target.querySelector("button[type=submit]");
-    await withBusyButton(btn, "Speichere…", async () => {
+    await withBusyButton(btn, t("btn_saving"), async () => {
       try {
         await apiFetch("api/schedules", {
           method: "POST",
@@ -1389,12 +1841,13 @@ document.addEventListener("DOMContentLoaded", () => {
             end_date: $("#sc-end-date").value.trim(),
             start_time: $("#sc-start-time").value.trim(),
             end_time: $("#sc-end-time").value.trim(),
+            weekdays,
             priority: Number($("#sc-priority").value) || 10,
             enabled: $("#sc-enabled").checked,
           }),
         });
         closeModal("modal-schedule");
-        toast("Zeitplan gespeichert!", "success");
+        toast(t("toast_schedule_saved"), "success");
         await loadOverview();
       } catch (err) {
         toast(err.message, "error");
