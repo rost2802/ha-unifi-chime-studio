@@ -18,7 +18,6 @@ import httpx
 
 from .config_store import ConfigStore
 
-
 ALLOWED_EXTENSIONS = {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".webm", ".aac", ".opus"}
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB source limit
 PROTECT_MAX_BYTES = 950 * 1024       # Stay safely under UniFi Protect's 1 MB MP3 limit

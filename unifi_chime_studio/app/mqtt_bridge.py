@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 from typing import Any
@@ -15,6 +16,8 @@ from . import APP_VERSION
 from .config_store import ConfigStore
 from .protect_client import UniFiProtectClient
 from .scheduler import PresetScheduler
+
+logger = logging.getLogger(__name__)
 
 
 def _slug(text: str) -> str:
@@ -102,8 +105,8 @@ class MqttBridge:
                 self._client.publish(f"{prefix}/availability", "offline", retain=True)
                 self._client.loop_stop()
                 self._client.disconnect()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("MQTT disconnect cleanup ignored: %s", exc)
             self._client = None
         self._connected = False
 
@@ -372,7 +375,7 @@ class MqttBridge:
 
     async def _handle_command(self, topic: str, payload: str) -> None:
         prefix = self.store.get_settings().get("mqtt_topic_prefix", "unifi_chime_studio")
-        sub = topic[len(f"{prefix}/cmd/"):] if topic.startswith(f"{prefix}/cmd/") else topic
+        sub = topic.removeprefix(f"{prefix}/cmd/")
         try:
             if sub == "schedules_enabled":
                 enabled = payload.upper() in ("ON", "TRUE", "1")

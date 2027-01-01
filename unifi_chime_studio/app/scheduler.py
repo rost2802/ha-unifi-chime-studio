@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+from collections.abc import Awaitable, Callable
 from datetime import date, datetime
-from typing import Any, Awaitable, Callable
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from .config_store import ConfigStore
 from .protect_client import UniFiProtectClient
+
+logger = logging.getLogger(__name__)
 
 
 def _parse_mmdd(value: str) -> tuple[int, int] | None:
@@ -180,7 +184,7 @@ class PresetScheduler:
         tz_name = self.store.get_settings().get("timezone") or "Europe/Berlin"
         try:
             tz = ZoneInfo(tz_name)
-        except Exception:
+        except (KeyError, ValueError, OSError):
             tz = ZoneInfo("UTC")
         return datetime.now(tz)
 
@@ -294,8 +298,8 @@ class PresetScheduler:
             if notify and self.on_state_changed:
                 try:
                     await self.on_state_changed()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("State-changed callback failed: %s", exc)
 
             return {
                 "success": len(errors) == 0,
@@ -364,7 +368,7 @@ class PresetScheduler:
         try:
             await asyncio.wait_for(self._stop_event.wait(), timeout=10.0)
             return
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass
 
         while not self._stop_event.is_set():
@@ -380,5 +384,5 @@ class PresetScheduler:
                     self._last_loop_error = err_text
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=60.0)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass

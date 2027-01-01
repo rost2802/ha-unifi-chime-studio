@@ -11,10 +11,9 @@ import json
 import os
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-
 
 HA_OPTIONS_FILE = Path("/data/options.json")
 
@@ -88,7 +87,7 @@ class ConfigStore:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             return data if isinstance(data, dict) else {}
-        except Exception:
+        except (OSError, json.JSONDecodeError):
             return {}
 
     def _atomic_write(self, path: Path, payload: dict[str, Any], mode: int | None = None) -> None:
@@ -230,7 +229,7 @@ class ConfigStore:
             sid = record.get("id") or str(uuid.uuid4())[:12]
             item = copy.deepcopy(record)
             item["id"] = sid
-            item.setdefault("created_at", datetime.now(timezone.utc).isoformat())
+            item.setdefault("created_at", datetime.now(UTC).isoformat())
             for idx, existing in enumerate(sounds):
                 if existing.get("id") == sid:
                     sounds[idx] = item
@@ -269,7 +268,7 @@ class ConfigStore:
             pid = preset.get("id") or str(uuid.uuid4())[:10]
             item = copy.deepcopy(preset)
             item["id"] = pid
-            item["updated_at"] = datetime.now(timezone.utc).isoformat()
+            item["updated_at"] = datetime.now(UTC).isoformat()
 
             # Enforce single default preset invariant
             if item.get("is_default"):
@@ -367,7 +366,7 @@ class ConfigStore:
             self._state["manual_override"] = bool(manual_override)
             if last_schedule_key is not None:
                 self._state["last_schedule_key"] = last_schedule_key
-            self._state["last_applied_at"] = datetime.now(timezone.utc).isoformat()
+            self._state["last_applied_at"] = datetime.now(UTC).isoformat()
             self._save_state()
 
     def set_manual_override(self, last_schedule_key: str | None = None) -> None:
@@ -397,7 +396,7 @@ class ConfigStore:
             logs.insert(
                 0,
                 {
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "timestamp": datetime.now(UTC).isoformat(),
                     "level": level,
                     "message": message,
                     "details": details,

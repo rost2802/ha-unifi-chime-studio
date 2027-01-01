@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import logging
 import re
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,7 @@ import httpx
 
 from .config_store import ConfigStore
 
+logger = logging.getLogger(__name__)
 
 # Candidate dot-paths where UniFi Protect stores a doorbell/G6 Entry's own ringtone ID
 DOORBELL_TONE_FIELD_CANDIDATES: list[str] = [
@@ -136,9 +138,7 @@ def sanitize_for_diagnostics(obj: Any, depth: int = 0) -> Any:
         result: dict[str, Any] = {}
         for k, v in obj.items():
             kl = str(k).lower()
-            if _is_sensitive_key(kl):
-                result[k] = "**REDACTED**"
-            elif isinstance(v, str) and "version" not in kl and _IPV4_RE.match(v.strip()):
+            if _is_sensitive_key(kl) or (isinstance(v, str) and "version" not in kl and _IPV4_RE.match(v.strip())):
                 result[k] = "**REDACTED**"
             else:
                 result[k] = sanitize_for_diagnostics(v, depth + 1)
@@ -830,8 +830,8 @@ class UniFiProtectClient:
                     rt_json = _safe_json(r_rt, "/api/ringtones")
                     if isinstance(rt_json, list):
                         ringtones = self._extract_ringtones({"ringtones": rt_json}, chimes)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Optional /api/ringtones fallback skipped: %s", exc)
 
         nvr = bootstrap.get("nvr") or {}
         nvr_info = {
@@ -1123,8 +1123,8 @@ class UniFiProtectClient:
                     data: Any = {}
                     try:
                         data = resp.json()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug("Upload response was not JSON: %s", exc)
                     ringtone_id = _extract_uploaded_ringtone_id(data)
                     self.store.add_log(
                         "info",
@@ -1239,7 +1239,7 @@ class UniFiProtectClient:
                         "nvr_version": nvr.get("version"),
                         "nvr_model": nvr.get("marketName") or nvr.get("type"),
                         "nvr_audio_keys": [
-                            k for k in nvr.keys()
+                            k for k in nvr
                             if any(kw in k.lower() for kw in ("ring", "tone", "sound", "audio", "doorbell", "chime"))
                         ],
                         "ringtones_count": len(boot.get("ringtones") or []),

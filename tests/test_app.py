@@ -35,15 +35,15 @@ except ModuleNotFoundError:
     _stub.TimeoutException = TimeoutError
     sys.modules["httpx"] = _stub
 
-from app import APP_VERSION  # noqa: E402
-from app.audio_studio import AudioStudio, sanitize_protect_name, validate_external_url  # noqa: E402
-from app.config_store import ConfigStore  # noqa: E402
-from app.protect_client import (  # noqa: E402
+from app import APP_VERSION
+from app.audio_studio import AudioStudio, sanitize_protect_name, validate_external_url
+from app.config_store import ConfigStore
+from app.protect_client import (
     UniFiProtectClient,
     _extract_uploaded_ringtone_id,
     sanitize_for_diagnostics,
 )
-from app.scheduler import (  # noqa: E402
+from app.scheduler import (
     PresetScheduler,
     schedule_matches_now,
     validate_schedule_date,
@@ -499,9 +499,8 @@ class TestUniFiChimeStudio(unittest.TestCase):
         if not HAS_HTTPX:
             self.skipTest("FastAPI/httpx not installed on bare host")
         try:
-            from fastapi.testclient import TestClient
-
             from app.main import create_app
+            from fastapi.testclient import TestClient
         except ModuleNotFoundError:
             self.skipTest("FastAPI not installed on bare host")
 

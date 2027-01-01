@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
@@ -13,12 +13,11 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 
 from . import APP_VERSION
-from .audio_studio import AudioStudio, MAX_UPLOAD_BYTES, safe_filename_stem
+from .audio_studio import MAX_UPLOAD_BYTES, AudioStudio, safe_filename_stem
 from .config_store import ConfigStore
 from .mqtt_bridge import MqttBridge
 from .protect_client import UniFiProtectClient
 from .scheduler import PresetScheduler, validate_schedule_date, validate_schedule_time
-
 
 STATIC_DIR = Path(__file__).parent / "static"
 PROTECT_CREDENTIAL_KEYS = {"protect_host", "verify_ssl", "api_key", "username", "password"}
@@ -330,8 +329,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.post("/api/sounds/upload")
     async def upload_sound(
-        file: UploadFile = File(...),
-        title: str | None = Form(default=None),
+        file: Annotated[UploadFile, File()],
+        title: Annotated[str | None, Form()] = None,
     ) -> dict[str, Any]:
         try:
             content = await _read_upload_limited(file)
