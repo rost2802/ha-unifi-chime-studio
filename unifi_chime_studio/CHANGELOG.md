@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.0
+- Ausführliche Schritt-für-Schritt-Anleitung mit durchgängig englischen und deutschen UniFi-OS-, UniFi-Protect- und Home-Assistant-Menübezeichnungen in `README.md`, `DOCS.md` sowie als neuer Tab **📖 Anleitung** direkt in der App-Oberfläche.
+- **📜 Aktivitätsprotokoll** aus dem Tab *Presets & Zeitpläne* in den Tab **⚙️ Einstellungen & Diagnose** verschoben.
+
 ## 1.1.0
 - Exakte Dual-ID-Unterstützung über `/proxy/protect/api/files/ringtones` für UniFi Protect 6.x/7.x:
   - Ordnet jedem Klingelton automatisch die jeweilige Chime-ID (`.mp3`, `supportedBy: ["chime", "speaker"]`) und Türklingel-/G6-Entry-ID (`.ogg`, `supportedBy: ["doorbell"]`) zu.

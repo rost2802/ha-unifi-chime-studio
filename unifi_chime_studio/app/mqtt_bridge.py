@@ -213,7 +213,7 @@ class MqttBridge:
             "name": "UniFi Chime Studio",
             "manufacturer": "UniFi Chime Studio",
             "model": "Home Assistant App",
-            "sw_version": "1.1.0",
+            "sw_version": "1.2.0",
         }
         avail = f"{prefix}/availability"
 

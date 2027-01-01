@@ -18,7 +18,7 @@ from .protect_client import UniFiProtectClient
 from .scheduler import PresetScheduler
 
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 STATIC_DIR = Path(__file__).parent / "static"
 
 

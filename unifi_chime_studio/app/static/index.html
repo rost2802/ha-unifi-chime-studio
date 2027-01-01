@@ -38,6 +38,7 @@
       <button class="tab" data-tab="studio">🎚️ Sound-Studio &amp; Download</button>
       <button class="tab" data-tab="schedules">📅 Presets &amp; Zeitpläne</button>
       <button class="tab" data-tab="settings">⚙️ Einstellungen &amp; Diagnose</button>
+      <button class="tab" data-tab="guide">📖 Anleitung</button>
     </nav>
 
     <main class="content">
@@ -156,11 +157,6 @@
             <div id="schedules-list" class="stack mt-md"></div>
           </div>
         </div>
-
-        <div class="card mt-lg">
-          <h3>📜 Aktivitätsprotokoll</h3>
-          <div id="logs-list" class="log-list"></div>
-        </div>
       </section>
 
       <!-- TAB 4: SETTINGS & DIAGNOSTICS -->
@@ -183,14 +179,15 @@
             <label class="field">
               <span>Offizieller Protect Integration API-Key (<code>X-API-Key</code>) <span id="hint-api-key" class="tag"></span></span>
               <input type="password" id="cfg-api-key" placeholder="Neuen API-Key eingeben (leer lassen zum Beibehalten)" autocomplete="off" />
-              <small class="muted">Erstellen in UniFi Protect: <em>Settings → Control Plane → Integrations → API Key</em> (offizielle API für Smart Chimes).</small>
+              <small class="muted">UniFi Protect: <em>Settings → Control Plane → Integrations → API Keys</em> (DE: <em>Einstellungen → Control Plane → Integrationen → API-Schlüssel</em>).</small>
             </label>
 
             <hr class="divider" />
 
             <label class="field">
               <span>Lokaler Protect-Benutzername (empfohlen für G6 Entry, Ringtone-Liste &amp; Auto-Upload)</span>
-              <input type="text" id="cfg-username" placeholder="z. B. chime-app (Local Access Only, Protect Admin)" autocomplete="username" />
+              <input type="text" id="cfg-username" placeholder="z. B. chime-studio (Restrict to Local Access Only)" autocomplete="username" />
+              <small class="muted">UniFi OS: <em>Admins &amp; Users → Add Admin → Restrict to Local Access Only</em> (DE: <em>Admins &amp; Benutzer → Admin hinzufügen → Nur auf lokalen Zugriff beschränken</em>), Protect-Rolle <em>Full Management / Vollständige Verwaltung</em>.</small>
             </label>
 
             <label class="field">
@@ -281,6 +278,107 @@
             </div>
           </div>
           <pre id="diag-output" class="code-box">Noch nicht ausgeführt.</pre>
+        </div>
+
+        <div class="card mt-lg">
+          <div class="section-header compact">
+            <div>
+              <h3>📜 Aktivitätsprotokoll</h3>
+              <p class="muted small">Zeigt die letzten Aktionen, automatischen Zeitplan-Wechsel, Protect-Uploads und eventuelle Fehlermeldungen.</p>
+            </div>
+          </div>
+          <div id="logs-list" class="log-list"></div>
+        </div>
+      </section>
+
+      <!-- TAB 5: DETAILED IN-APP GUIDE -->
+      <section id="tab-guide" class="tab-panel">
+        <div class="section-header">
+          <div>
+            <h2>📖 Ausführliche Anleitung – UniFi Chime Studio</h2>
+            <p class="muted">Schritt-für-Schritt-Einrichtung für UniFi Protect (englische &amp; deutsche Menübezeichnungen), Sound-Studio, Saison-Zeitpläne und Home Assistant MQTT.</p>
+          </div>
+        </div>
+
+        <div class="guide-grid">
+          <div class="card stack">
+            <h3>1️⃣ Vorbereitung in UniFi OS &amp; UniFi Protect</h3>
+            <p class="muted small">Wichtig: Melde dich immer direkt über die <strong>lokale IP-Adresse</strong> deiner UniFi-Konsole an (z. B. <code>https://192.168.1.1</code>), <strong>nicht</strong> über <code>unifi.ui.com</code>.</p>
+
+            <div class="guide-box">
+              <strong>A) Lokalen Protect-Benutzer anlegen (für G6 Entry, Ringtone-Liste &amp; Upload)</strong>
+              <ol class="guide-steps">
+                <li>Öffne die UniFi OS Konsole (<code>https://&lt;KONSOLE-IP&gt;</code>).</li>
+                <li>Navigiere zu <span class="menu-path">EN: Admins &amp; Users</span> / <span class="menu-path">DE: Admins &amp; Benutzer</span> (je nach Version auch unter <span class="menu-path">Settings → Admins &amp; Users</span> / <span class="menu-path">Einstellungen → Admins &amp; Benutzer</span>).</li>
+                <li>Klicke auf <span class="menu-path">EN: Add Admin / Create New</span> / <span class="menu-path">DE: Admin hinzufügen / Neu erstellen</span>.</li>
+                <li>Aktiviere <span class="menu-path">EN: Restrict to Local Access Only</span> / <span class="menu-path">DE: Nur auf lokalen Zugriff beschränken</span> (Cloud-Konten/SSO funktionieren für lokale API-Aufrufe nicht).</li>
+                <li>Vergib Benutzername (z. B. <code>chime-studio</code>) und Passwort.</li>
+                <li>Setze die Berechtigung für <strong>UniFi Protect</strong> auf <span class="menu-path">EN: Full Management (Admin)</span> / <span class="menu-path">DE: Vollständige Verwaltung (Admin)</span> und speichere mit <span class="menu-path">Add / Erstellen</span>.</li>
+              </ol>
+            </div>
+
+            <div class="guide-box">
+              <strong>B) Offiziellen Protect Integration API-Key erstellen (für Smart Chimes)</strong>
+              <ol class="guide-steps">
+                <li>Öffne auf deiner lokalen Konsole die App <strong>UniFi Protect</strong>.</li>
+                <li>Gehe links unten auf <span class="menu-path">EN: Settings (⚙️) → Control Plane → Integrations</span> / <span class="menu-path">DE: Einstellungen (⚙️) → Control Plane (Steuerungsebene) → Integrationen</span>.</li>
+                <li>Vergib im Bereich <span class="menu-path">EN: API Keys</span> / <span class="menu-path">DE: API-Schlüssel</span> einen Namen (z. B. <code>Chime Studio</code>) und klicke auf <span class="menu-path">EN: Create API Key</span> / <span class="menu-path">DE: API-Schlüssel erstellen</span>.</li>
+                <li><strong>Sofort kopieren</strong> – der Schlüssel wird aus Sicherheitsgründen nur einmal angezeigt.</li>
+              </ol>
+            </div>
+          </div>
+
+          <div class="card stack">
+            <h3>2️⃣ Einrichtung in UniFi Chime Studio</h3>
+            <ol class="guide-steps">
+              <li>Wechsle oben in den Tab <strong>⚙️ Einstellungen &amp; Diagnose</strong>.</li>
+              <li>Trage die lokale Adresse deiner Konsole ein (z. B. <code>https://192.168.1.1</code>).</li>
+              <li>Lasse <em>SSL-Zertifikat prüfen</em> deaktiviert, solange deine UniFi-Konsole ihr Standard-Zertifikat nutzt.</li>
+              <li>Trage den <strong>API-Key (<code>X-API-Key</code>)</strong> sowie den <strong>lokalen Protect-Benutzernamen &amp; das Passwort</strong> ein.</li>
+              <li>Für Home Assistant MQTT belasse <em>Mosquitto Broker automatisch über Supervisor verbinden</em> aktiv (funktioniert sofort mit der offiziellen HA-App <em>Mosquitto broker</em>).</li>
+              <li>Klicke auf <strong>🔌 Speichern &amp; Verbindung testen</strong>.</li>
+            </ol>
+
+            <div class="guide-box">
+              <strong>Wie erkennt die App Chime &amp; G6 Entry automatisch?</strong>
+              <p class="muted small">UniFi Protect (ab v6/v7) speichert für jeden Klingelton unter <code>/api/files/ringtones</code> <strong>zwei Dateien</strong>: eine <code>.mp3</code>-Datei für Smart Chimes und eine <code>.ogg</code>-Datei für Türklingeln wie die <strong>G6 Entry</strong>. UniFi Chime Studio ordnet diese Dual-IDs automatisch zu – du wählst einfach den Klartext-Namen (z. B. <em>Default</em> oder <em>all i want for christmas</em>).</p>
+            </div>
+          </div>
+
+          <div class="card stack">
+            <h3>3️⃣ Sound-Studio, Download &amp; Protect-Upload</h3>
+            <ol class="guide-steps">
+              <li><strong>Ton importieren:</strong> Im Tab <strong>🎚️ Sound-Studio &amp; Download</strong> kannst du eigene Dateien (<code>MP3</code>, <code>WAV</code>, <code>M4A</code>, <code>OGG</code>, <code>FLAC</code>) hochladen, eine direkte MP3-/YouTube-URL per <code>yt-dlp</code> laden oder direkt über <strong>MyInstants</strong> kostenlose Sounds suchen &amp; vorhören.</li>
+              <li><strong>Zuschneiden &amp; Optimieren:</strong> Klicke auf <strong>✂️ Bearbeiten</strong>. Markiere Start/Ende direkt in der Wellenform, setze optional Fade-In/Fade-Out oder Loudness-Normalisierung und klicke auf <strong>💾 Rendern &amp; Speichern</strong>. Die App erzeugt automatisch eine Protect-konforme <strong>Mono-MP3 (&lt; 1 MB)</strong>.</li>
+              <li><strong>Nach UniFi Protect übertragen:</strong> Klicke auf <strong>☁️ Zu Protect</strong>.</li>
+              <li><strong>Fallback (manueller Upload in Protect):</strong> Falls ein Protect-Update den Direkt-Upload blockiert, klicke einfach auf <strong>⬇ MP3</strong>, lade die fertige MP3 einmalig in UniFi Protect unter <span class="menu-path">EN: Settings → System → Audio Files</span> / <span class="menu-path">DE: Einstellungen → System → Audiodateien</span> (bzw. direkt in den Geräteeinstellungen unter <span class="menu-path">EN: Devices → [Türklingel/Chime] → Settings → Doorbell Tone / Chime</span> / <span class="menu-path">DE: Geräte → [Türklingel/Gong] → Einstellungen → Klingelton</span>) hoch und klicke in Chime Studio oben rechts auf <strong>↻ Mit Protect synchronisieren</strong>.</li>
+            </ol>
+          </div>
+
+          <div class="card stack">
+            <h3>4️⃣ Presets, Saison-Zeitpläne &amp; HA MQTT</h3>
+            <ol class="guide-steps">
+              <li><strong>Standard-Preset anlegen:</strong> Erstelle im Tab <strong>📅 Presets &amp; Zeitpläne</strong> zuerst ein Preset <em>Standard</em>, wähle deine normalen Töne für Chime &amp; G6 Entry und aktiviere <strong>Als Standard-Preset verwenden</strong>.</li>
+              <li><strong>Saison-Presets anlegen:</strong> Erstelle weitere Presets (z. B. <em>🎄 Weihnachten</em>, <em>🎃 Halloween</em>, <em>🌙 Nachtruhe</em>). Das bloße Speichern ändert noch nichts auf deiner UDM Pro.</li>
+              <li><strong>Zeitplan verknüpfen:</strong> Klicke auf eine Schnellvorlage (z. B. <em>🎄 Weihnachten 01.12.–26.12.</em>) und wähle dein Weihnachts-Preset. Höhere Priorität gewinnt bei Überschneidungen (z. B. Nachtruhe = Priorität 50 vor Weihnachten = Priorität 20).</li>
+              <li><strong>Automationen in Home Assistant (via MQTT):</strong> Jedes Preset und jedes Gerät erscheint automatisch unter <span class="menu-path">EN: Settings → Devices &amp; Services → MQTT</span> / <span class="menu-path">DE: Einstellungen → Geräte &amp; Dienste → MQTT</span> als Gerät <strong>UniFi Chime Studio</strong> (Entitäten: <code>select</code> für Aktives Preset / Chime-Ton / Türklingel-Ton, <code>switch</code> für Zeitpläne aktiv, <code>button</code> für Test-Klingeln, <code>sensor</code> für Aktiver Zeitplan).</li>
+            </ol>
+            <pre class="code-box">action: select.select_option
+target:
+  entity_id: select.unifi_chime_studio_aktives_preset
+data:
+  option: "Weihnachten"</pre>
+          </div>
+        </div>
+
+        <div class="card mt-lg stack">
+          <h3>5️⃣ Fehlerbehebung &amp; API-Diagnose</h3>
+          <ul class="guide-steps">
+            <li><strong>Verbindung / Login schlägt fehl (HTTP 401/403):</strong> Prüfe, ob ein <em>lokaler</em> Benutzer (<span class="menu-path">Restrict to Local Access Only</span> / <span class="menu-path">Nur auf lokalen Zugriff beschränken</span>) verwendet wird und ob die Rolle für Protect auf <span class="menu-path">Full Management</span> / <span class="menu-path">Vollständige Verwaltung</span> steht.</li>
+            <li><strong>Töne fehlen oder G6 Entry reagiert nicht:</strong> Öffne <strong>⚙️ Einstellungen &amp; Diagnose</strong>, prüfe das <strong>📜 Aktivitätsprotokoll</strong> und starte einmal <strong>🔍 API-Diagnose starten</strong>. Alle Passwörter, Tokens, IPs und MAC-Adressen werden dabei automatisch entfernt (<code>**REDACTED**</code>).</li>
+            <li><strong>MQTT getrennt:</strong> Prüfe, ob die HA-App <em>Mosquitto broker</em> gestartet ist, oder gib unter <em>Einstellungen</em> die MQTT-Daten manuell ein.</li>
+            <li><strong>Lautstärke-Tipp:</strong> Ändere Lautstärke und Ton am besten gemeinsam über Chime Studio (Presets oder Geräte-Karte), da manche Protect-Firmware-Versionen bei isolierten Lautstärke-Änderungen über andere Integrationen den Klingelton zurücksetzen können.</li>
+          </ul>
         </div>
       </section>
     </main>

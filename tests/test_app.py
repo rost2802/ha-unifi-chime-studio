@@ -269,6 +269,13 @@ class TestUniFiChimeStudio(unittest.TestCase):
         self.assertNotIn('"/api/', js_src)
         self.assertNotIn("'/api/", js_src)
         self.assertNotIn("`/api/", js_src)
+        # Activity log lives in Settings & Diagnostics, and Guide tab exists
+        sched_start = html_src.index('id="tab-schedules"')
+        settings_start = html_src.index('id="tab-settings"')
+        guide_start = html_src.index('id="tab-guide"')
+        logs_pos = html_src.index('id="logs-list"')
+        self.assertTrue(settings_start < logs_pos < guide_start)
+        self.assertLess(sched_start, settings_start)
 
     def test_audio_upload_and_ffmpeg_trim_if_available(self) -> None:
         if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
